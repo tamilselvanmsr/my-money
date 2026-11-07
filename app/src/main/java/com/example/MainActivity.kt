@@ -736,6 +736,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
 
     // Bottom Sheet & Dialog control states
     var showAddDialog by remember { mutableStateOf(false) }
+    var showTransactionSavedOverlay by remember { mutableStateOf(false) }
     var showCsvDialog by remember { mutableStateOf(false) }
     var showAppMenu by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -1339,8 +1340,15 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             onConfirm = { title, amount, categoryName, type, note, timestamp ->
                 viewModel.addTransaction(title, amount, categoryName, type, note, timestamp)
                 showAddDialog = false
+                showTransactionSavedOverlay = true
             }
         )
+    }
+
+    // Fullscreen success animation (green checkmark + confirmation tone) shown right after
+    // a manual transaction is saved — mirrors the "payment successful" screen UPI apps show.
+    if (showTransactionSavedOverlay) {
+        TransactionSavedOverlay(onDone = { showTransactionSavedOverlay = false })
     }
 
     // Modal Dialog: Export CSV Data
@@ -1541,6 +1549,50 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
 
 }
 
+/** Fullscreen "payment successful" style overlay (green checkmark + confirmation tone),
+ * shown briefly right after a manual transaction is saved — mirrors the success screen
+ * UPI apps show right after a payment completes. Auto-dismisses itself after a short delay. */
+@Composable
+private fun TransactionSavedOverlay(onDone: () -> Unit) {
+    val successGreen = Color(0xFF00C853)
+    val scaleAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        try {
+            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 90)
+            toneGen.startTone(android.media.ToneGenerator.TONE_CDMA_CONFIRM, 200)
+            delay(250)
+            toneGen.release()
+        } catch (_: Throwable) { /* no audio hardware / silent mode — animation still plays */ }
+    }
+    LaunchedEffect(Unit) {
+        scaleAnim.animateTo(1f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow))
+        delay(1100)
+        onDone()
+    }
+    Dialog(
+        onDismissRequest = onDone,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B3D21)) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        shape = CircleShape,
+                        color = successGreen,
+                        modifier = Modifier.size(110.dp).scale(scaleAnim.value)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(60.dp))
+                        }
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Text("Transaction Saved", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                }
+            }
+        }
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SCREEN 1 — RECORDS / DASHBOARD
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1620,6 +1672,13 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         computeWalletBalances(historicalTxs, accounts, carryOverPreviousAmount = true, consolidate = consolidateAccounts)
     } else {
         computeWalletBalances(periodTransactions, accounts, carryOverPreviousAmount = false, consolidate = consolidateAccounts)
+    }
+
+    // Accounts actually shown in Records: hides an account whose balance is effectively
+    // zero (within ±0.99 — floating-point residue / sub-rupee noise), regardless of the
+    // Account Center's hide setting or whether it had activity this period.
+    val visibleRecordsAccounts = accounts.filter { acc ->
+        kotlin.math.abs(walletsBalances[acc.name] ?: 0.0) > 0.99
     }
 
     // Running balance per transaction — walks the full transaction history in chronological order
@@ -1715,7 +1774,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     val totalIncome = monthTransactions.filter { it.type == "INCOME" }.sumOf { it.amount }
     val totalExpense = monthTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
     val netBalance = totalIncome - totalExpense
-    val totalWealth = walletsBalances.values.sum()
+    val totalWealth = visibleRecordsAccounts.sumOf { walletsBalances[it.name] ?: 0.0 }
 
     // Pro savings banner: remember must be outside LazyColumn (LazyListScope is not @Composable)
     val sdfBanner = remember { SimpleDateFormat("yyyy-MM", Locale.getDefault()) }
@@ -2141,7 +2200,9 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        val walletList = listOf("All") + accounts.map { it.name }
+                        // Same visibility rule used for the "ALL" total above, so the chip
+                        // row and the aggregate never disagree about which accounts count.
+                        val walletList = listOf("All") + visibleRecordsAccounts.map { it.name }
                         items(walletList) { name ->
                             val isSelected = selectedWallet == name
 
@@ -5449,12 +5510,14 @@ val suitableIconsList = listOf(
     "donation" to Icons.Default.VolunteerActivism,
     "drinks" to Icons.Default.LocalBar,
     "eco" to Icons.Default.Eco,
+    "eggs" to Icons.Default.Egg,
     "education" to Icons.Default.School,
     "bolt" to Icons.Default.Bolt,
     "etf" to Icons.Default.BarChart,
     "flight" to Icons.Default.Flight,
     "flowers" to Icons.Default.LocalFlorist,
     "fruits" to Icons.Default.WaterDrop,
+    "non_veg" to Icons.Default.SetMeal,
     "localgasstation" to Icons.Default.LocalGasStation,
     "entertainment" to Icons.Default.LocalPlay,
     "mutual_fund" to Icons.Default.AccountBalance,
@@ -5543,6 +5606,7 @@ fun iconLabel(key: String): String = when (key) {
     "checkroom" -> "Clothing"
     "payments" -> "Payment"
     "eco" -> "Eco"
+    "eggs" -> "Eggs"
     "twowheeler" -> "Bike"
     "bolt" -> "Electric"
     "creditcard" -> "Card"
@@ -5569,6 +5633,7 @@ fun iconLabel(key: String): String = when (key) {
     "maintenance" -> "Repair"
     "drinks" -> "Drinks"
     "fruits" -> "Fruits"
+    "non_veg" -> "Non Veg"
     "campfire" -> "Camp"
     "shoes" -> "Shoes"
     "party" -> "Party"
@@ -5630,6 +5695,8 @@ fun iconDefaultColor(key: String): Color = when (key) {
     "checkroom" -> Color(0xFFC2185B)
     "payments" -> Color(0xFFFFA000)
     "eco", "fruits", "groceries" -> Color(0xFF4CAF50)
+    "non_veg" -> Color(0xFFBF360C)
+    "eggs" -> Color(0xFFFFD700)
     "twowheeler" -> Color(0xFFFF8F00)
     "bolt" -> Color(0xFFFFC107)
     "creditcard" -> Color(0xFF5D4037)
@@ -6237,6 +6304,12 @@ fun BudgetsScreen(
         val unbudgetedCats = standardCategoriesList.filter { cat ->
             activeBudgets.none { it.category.equals(cat.name, ignoreCase = true) }
         }
+        // Not-budgeted categories aren't drag-reorderable (unlike the budgeted list above),
+        // so they're shown alphabetically instead of in whatever order they happen to merge
+        // in — split into built-in vs. user-created so each gets its own clearly labeled,
+        // alphabetically sorted group.
+        val unbudgetedStandardCats = unbudgetedCats.filter { !it.isCustom }.sortedBy { it.displayName }
+        val unbudgetedCustomCats = unbudgetedCats.filter { it.isCustom }.sortedBy { it.displayName }
 
         item {
             Column(
@@ -6395,7 +6468,7 @@ fun BudgetsScreen(
                     } // end key(cat.name)
                     if (c.isBorderless && budgetCatIdx < budgetedCats.size - 1) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
                 } // end budgetedCats.forEach
-                if (unbudgetedCats.isNotEmpty()) {
+                if (unbudgetedStandardCats.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
@@ -6406,7 +6479,7 @@ fun BudgetsScreen(
                         if (c.isBorderless) HorizontalDivider(color = c.flatDividerBold, thickness = if (c.isDark) 1.dp else 1.5.dp)
                     }
                 }
-                unbudgetedCats.forEachIndexed { budgetCatIdx, cat ->
+                unbudgetedStandardCats.forEachIndexed { budgetCatIdx, cat ->
                     val catIncome = txs.filter {
                         val txMonth = sdfMonth.format(Date(it.timestamp))
                         txMonth == rawMonthYear && it.type == "INCOME" && it.category.equals(cat.name, ignoreCase = true)
@@ -6457,8 +6530,73 @@ fun BudgetsScreen(
                             }
                         }
                     }
-                    if (c.isBorderless && budgetCatIdx < unbudgetedCats.size - 1) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
-                }  // end unbudgetedCats.forEachIndexed
+                    if (c.isBorderless && budgetCatIdx < unbudgetedStandardCats.size - 1) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
+                }  // end unbudgetedStandardCats.forEachIndexed
+
+                if (unbudgetedCustomCats.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "CUSTOM CATEGORIES",
+                            fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp,
+                            color = c.textSecondary, modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                        if (c.isBorderless) HorizontalDivider(color = c.flatDividerBold, thickness = if (c.isDark) 1.dp else 1.5.dp)
+                    }
+                }
+                unbudgetedCustomCats.forEachIndexed { budgetCatIdx, cat ->
+                    val catIncome = txs.filter {
+                        val txMonth = sdfMonth.format(Date(it.timestamp))
+                        txMonth == rawMonthYear && it.type == "INCOME" && it.category.equals(cat.name, ignoreCase = true)
+                    }.sumOf { it.amount }
+                    val catExpense = monthExpenses.filter { it.category.equals(cat.name, ignoreCase = true) }.sumOf { it.amount }
+                    Surface(
+                        color = c.cardBg,
+                        shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
+                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showEditCategoryDialog = cat }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(shape = CircleShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(46.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(imageVector = cat.icon, contentDescription = cat.name, tint = cat.color, modifier = Modifier.size(24.dp))
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            if (activeCategoryTypeTab == "INCOME") {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(cat.displayName, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (catIncome > 0) {
+                                        Text("${compactCurrency(catIncome)} received", fontSize = 11.sp, color = c.income, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            } else {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(cat.displayName, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (catExpense > 0) {
+                                        Text("${compactCurrency(catExpense)} spent", fontSize = 11.sp, color = c.expense, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = { showBudgetAmountDialog = cat },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
+                                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(if (activeCategoryTypeTab == "INCOME") "Set Expected" else "Set Budget", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    if (c.isBorderless && budgetCatIdx < unbudgetedCustomCats.size - 1) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
+                }  // end unbudgetedCustomCats.forEachIndexed
 
                 // "Copy from last month" — shown below unbudgeted list, only for EXPENSE tab
                 if (unbudgetedCats.isNotEmpty() && activeCategoryTypeTab == "EXPENSE") {

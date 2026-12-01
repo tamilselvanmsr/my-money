@@ -88,6 +88,38 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val BUDGET_ALERT_FLOOR = 0.75
     private fun budgetAlertActiveKey(monthYear: String, category: String) = "budget_alert_${monthYear}_${category.uppercase(Locale.getDefault())}_active"
     private fun budgetAlertLastSpentKey(monthYear: String, category: String) = "budget_alert_${monthYear}_${category.uppercase(Locale.getDefault())}_last_spent"
+
+    /** Short confirmation tone played after a delete action — wrapped in try/catch since a
+     *  missing audio route (silent mode, no audio HAL on some emulators) must never crash
+     *  the delete itself. Routed through STREAM_MUSIC (media volume) rather than
+     *  STREAM_NOTIFICATION, since plenty of users mute their notification sound/volume
+     *  entirely while still keeping media volume up — the same reason real payment apps
+     *  play their success/action sounds on the media stream, not the notification one.
+     *  A single short descending DTMF tone — distinct, quick "removed" feel without being
+     *  a harsh alarm-style beep. */
+    private fun playDeleteSound() {
+        try {
+            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90)
+            toneGen.startTone(android.media.ToneGenerator.TONE_DTMF_2, 110)
+            viewModelScope.launch {
+                kotlinx.coroutines.delay(160)
+                toneGen.release()
+            }
+        } catch (_: Throwable) { }
+    }
+
+    /** Upbeat two-tone chime used for "scan inbox complete" — same STREAM_MUSIC reasoning
+     *  as [playDeleteSound]. */
+    private fun playScanCompleteSound() {
+        try {
+            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90)
+            toneGen.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 200)
+            viewModelScope.launch {
+                kotlinx.coroutines.delay(250)
+                toneGen.release()
+            }
+        } catch (_: Throwable) { }
+    }
     private val db = FinanceDatabase.getDatabase(application)
     private val repository = FinanceRepository(db.financeDao())
     private val createdAccountsCache = mutableMapOf<String, String>()
@@ -186,6 +218,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun setAccountAmountDecimals(v: Int) {
         _accountAmountDecimals.value = v
         prefs.edit().putInt("account_amount_decimals", v).apply()
+    }
+
+    // ── Number grouping style — Indian (1,00,000) vs. Global (100,000) ────────────
+    // Defaults to Global (false) to match the app's existing unchanged display behavior.
+    private val _useIndianNumberFormat = MutableStateFlow(prefs.getBoolean("use_indian_number_format", false))
+    val useIndianNumberFormat: StateFlow<Boolean> = _useIndianNumberFormat.asStateFlow()
+    fun setUseIndianNumberFormat(v: Boolean) {
+        _useIndianNumberFormat.value = v
+        prefs.edit().putBoolean("use_indian_number_format", v).apply()
     }
 
     // ── Balance sync scan toggle ───────────────────────────────────────────────
@@ -876,10 +917,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             if (isActualRename) {
                 repository.updateCategoryReferences(oldName, resolvedName)
                 _toastMessage.emit("Category renamed to '$resolvedName' and updated.")
-                addNotification("Category Updated", "Category renamed: '$oldName' → '$resolvedName'.")
+                addNotification("Category Updated", "Category renamed: '$oldName' → '$resolvedName'. Color: $colorHex")
             } else {
                 _toastMessage.emit("Category '$resolvedName' updated successfully!")
-                addNotification("Category Updated", "Category '$resolvedName' color/icon updated.")
+                addNotification("Category Updated", "Category '$resolvedName' color/icon updated. Color: $colorHex")
             }
         }
     }
@@ -915,12 +956,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 // 3. Update all existing transaction category references
                 repository.updateCategoryReferences(oldName, trimmedNew)
                 _toastMessage.emit("Category renamed to '$trimmedNew' and updated.")
+                addNotification("Category Updated", "Category renamed: '$oldName' → '$trimmedNew'. Color: $colorHex")
             } else {
                 // Just overriding the icon/color — reuse existing ID to avoid duplicate rows
                 val existingCustom = repository.getCustomCategoryByName(oldName)
                 val overrideCat = CustomCategory(id = existingCustom?.id ?: 0, name = oldName, iconName = iconNameWithType, colorHex = colorHex)
                 repository.insertCustomCategory(overrideCat)
                 _toastMessage.emit("Category '$standardDisplayName' icon/color updated.")
+                addNotification("Category Updated", "Category '$standardDisplayName' color/icon updated. Color: $colorHex")
             }
         }
     }
@@ -1295,9 +1338,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun deleteAllNotifications() {
         _notifications.value = emptyList()
         prefs.edit().remove("app_notifications_json").apply()
+        playDeleteSound()
     }
     fun deleteNotification(id: Long) {
         _notifications.update { list -> list.filter { it.id != id }.also { persistNotifications(it) } }
+        playDeleteSound()
     }
 
     private val _backupString = MutableStateFlow<String?>(null)
@@ -1648,7 +1693,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             // Mark as newly-added so the Records list shows the same "NEW" badge used for
             // freshly-imported SMS transactions — manual entries deserve the same cue.
             _recentlyImportedFingerprints.value = setOf("${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}")
-            _toastMessage.emit("Added: $resolvedTitle ($type)")
+            // No toast here — the fullscreen success overlay shown right after save already
+            // confirms it, so a toast would be a redundant second "it worked" signal.
         }
     }
 
@@ -1780,6 +1826,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 com.example.utils.parseCcSnapshotTags(tx.note)
             } else null
             repository.deleteTransaction(txId)
+            playDeleteSound()
             if (tx != null && tx.type == "EXPENSE") {
                 checkBudgetAfterReduction(tx.category, tx.timestamp, allTransactions.value.filter { it.id != txId })
             }
@@ -1805,6 +1852,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun deleteTransactionsInRange(startTime: Long, endTime: Long, label: String) {
         viewModelScope.launch {
             repository.deleteTransactionsInRange(startTime, endTime)
+            playDeleteSound()
             _toastMessage.emit("Deleted all transactions for $label")
             addNotification("Records Deleted", "All transactions for $label were deleted.")
         }
@@ -1813,6 +1861,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun deleteTransactionsByCategoryInRange(category: String, startTime: Long, endTime: Long) {
         viewModelScope.launch {
             repository.deleteTransactionsByCategoryInRange(category, startTime, endTime)
+            playDeleteSound()
             _toastMessage.emit("Deleted '$category' transactions for this period")
             addNotification("Records Deleted", "All '$category' transactions for this period were deleted.")
         }
@@ -1824,6 +1873,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             repository.clearBudgets()
             repository.clearAccounts()
             seedDefaultAccountsIfNeeded()
+            playDeleteSound()
             _toastMessage.emit("All data cleared successfully")
             addNotification("All Data Cleared", "All transactions, budgets, and accounts have been wiped.")
         }
@@ -2267,6 +2317,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 _toastMessage.emit("SMS Scan failed. Ensure SMS read permission is granted.")
             } finally {
                 _isSmsParsing.value = false
+                playScanCompleteSound()
             }
         }
     }
@@ -2382,6 +2433,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 _toastMessage.emit("Wallets scan failed. Check SMS permission.")
             } finally {
                 _isWalletPfScanning.value = false
+                playScanCompleteSound()
             }
         }
     }

@@ -76,6 +76,17 @@ object SmsParser {
         if (lowerBody.contains("balance expire") && !lowerBody.contains("added") && !hasTransactionKeywords(lowerBody)) {
             Log.d(TAG, "Excluded: balance expiry"); return null
         }
+        // Telecom/DTH "your plan/recharge has expired, recharge now to activate/continue"
+        // reminders — these are prompts to make a FUTURE recharge, not a confirmation that
+        // one happened, but they often carry a bare amount (the suggested plan price) and a
+        // sender ID that can collide with a wallet's own code (e.g. Jio's reminder gateway
+        // vs. "JIOPAY"), letting them slip through the wallet parsers below as a fake
+        // transaction. A genuine recharge SUCCESS SMS always pairs "recharge" with an actual
+        // debit/credit verb, so excluding whenever "expired" appears without one is safe.
+        if (lowerBody.contains("recharge") && (lowerBody.contains("expired") || lowerBody.contains("has expire")) &&
+            !hasTransactionKeywords(lowerBody)) {
+            Log.d(TAG, "Excluded: recharge/plan expiry reminder"); return null
+        }
 
         // 3. Balance-update early-exit
         tryParseBalanceUpdate(cleanBody, lowerBody, senderId, smsTimestamp)?.let { return it }

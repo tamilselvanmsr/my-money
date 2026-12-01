@@ -217,6 +217,23 @@ fun consolidateAccountName(raw: String): String {
 }
 
 // Base balances helper
+/** Builds the shared amount DecimalFormat used across every screen, honoring the user's
+ * chosen decimal-place count and number-grouping style (Indian "1,00,000" vs Global
+ * "100,000"). Indian grouping comes from a two-gap pattern ("#,##,##0") — Java's
+ * DecimalFormat natively supports a distinct secondary grouping size when the pattern
+ * itself encodes two different comma gaps, no locale juggling required. */
+fun amountDecimalFormat(decimals: Int, indianFormat: Boolean): DecimalFormat {
+    val integerPart = if (indianFormat) "#,##,##0" else "#,##0"
+    return DecimalFormat(if (decimals <= 0) "₹$integerPart" else "₹$integerPart." + "0".repeat(decimals))
+}
+
+/** Same grouping rule as [amountDecimalFormat] but without the ₹ prefix, for call sites
+ * that prepend their own currency symbol/sign. Always 2 decimals. */
+fun plainAmountFormat(indianFormat: Boolean): DecimalFormat {
+    val integerPart = if (indianFormat) "#,##,##0" else "#,##0"
+    return DecimalFormat("$integerPart.00")
+}
+
 /**
  * Computes the current balance for every wallet by replaying all transactions
  * from the account's base balance (or the most recent BALANCE_UPDATE snapshot).
@@ -1549,7 +1566,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
 
 }
 
-/** Fullscreen "payment successful" style overlay (green checkmark + confirmation tone),
+/** Fullscreen "payment successful" style overlay (green checkmark + success chime),
  * shown briefly right after a manual transaction is saved — mirrors the success screen
  * UPI apps show right after a payment completes. Auto-dismisses itself after a short delay. */
 @Composable
@@ -1557,12 +1574,21 @@ private fun TransactionSavedOverlay(onDone: () -> Unit) {
     val successGreen = Color(0xFF00C853)
     val scaleAnim = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
+        // Routed through STREAM_MUSIC (media volume), not STREAM_NOTIFICATION/the system
+        // notification tone — plenty of users mute their notification sound entirely while
+        // keeping media volume up, which left the old notification-tone approach silent for
+        // them. This is also the stream real payment apps (PhonePe/Paytm) use for their
+        // success sound, since it's audible regardless of ringer/notification settings.
+        // Two quick ascending notes (low → high) read as a cheerful "success" chime, closer
+        // to a payment-app confirmation than a single flat tone.
         try {
-            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 90)
-            toneGen.startTone(android.media.ToneGenerator.TONE_CDMA_CONFIRM, 200)
-            delay(250)
+            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 100)
+            toneGen.startTone(android.media.ToneGenerator.TONE_DTMF_5, 110)
+            delay(120)
+            toneGen.startTone(android.media.ToneGenerator.TONE_DTMF_9, 160)
+            delay(180)
             toneGen.release()
-        } catch (_: Throwable) { /* no audio hardware / silent mode — animation still plays */ }
+        } catch (_: Throwable) { /* no audio route / silent mode — animation still plays */ }
     }
     LaunchedEffect(Unit) {
         scaleAnim.animateTo(1f, animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow))
@@ -1622,8 +1648,9 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     val showRunningBalance by viewModel.showRunningBalance.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val accountAmountDecimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
-    val decFormat = remember(accountAmountDecimals) {
-        DecimalFormat(if (accountAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(accountAmountDecimals))
+    val useIndianNumberFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
+        amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
     }
 
     // Backed by the ViewModel (not a plain remember{}) so the selection survives switching
@@ -3179,6 +3206,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
     val anchorTime by viewModel.anchorDate.collectAsStateWithLifecycle()
     val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle(emptyList())
     val accountAmountDecimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val useIndianNumberFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
 
     var timeFilter by remember { mutableStateOf("MONTHLY") }
     val selectedModeIdx by viewModel.selectedAnalyticsModeIdx.collectAsStateWithLifecycle()
@@ -3581,6 +3609,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         percentSuffix = "of expenses",
                         emptyMessage = "No expense data available for this period.",
                         decimalPlaces = accountAmountDecimals,
+                        indianFormat = useIndianNumberFormat,
                         onCategoryTap = { cat ->
                             categoryDetailItem = cat
                         }
@@ -3598,6 +3627,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         percentSuffix = "of income",
                         emptyMessage = "No income data available for this period.",
                         decimalPlaces = accountAmountDecimals,
+                        indianFormat = useIndianNumberFormat,
                         onCategoryTap = { cat ->
                             categoryDetailItem = cat
                         }
@@ -3615,6 +3645,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         accent = c.expense,
                         emptyMessage = "No expense flow available for this period.",
                         decimalPlaces = accountAmountDecimals,
+                        indianFormat = useIndianNumberFormat,
                         onDayClick = { point ->
                             val cal = java.util.Calendar.getInstance().apply { timeInMillis = point.dateMillis }
                             val dayTxns = categoryFilteredTxns.filter { tx ->
@@ -3640,6 +3671,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         accent = c.income,
                         emptyMessage = "No income flow available for this period.",
                         decimalPlaces = accountAmountDecimals,
+                        indianFormat = useIndianNumberFormat,
                         onDayClick = { point ->
                             val cal = java.util.Calendar.getInstance().apply { timeInMillis = point.dateMillis }
                             val dayTxns = categoryFilteredTxns.filter { tx ->
@@ -3660,6 +3692,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     AnalyticsAccountSection(
                         accountStats = accountStats,
                         decimalPlaces = accountAmountDecimals,
+                        indianFormat = useIndianNumberFormat,
                         onAccountTap = { stats ->
                             accountDetailItem = stats
                         }
@@ -3679,10 +3712,10 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             tx.getAccountName() == stats.accountName ||
                 (tx.type == "TRANSFER" && tx.getTransferDestName() == stats.accountName)
         }
-        val decFormat = remember(accountAmountDecimals) {
-            DecimalFormat(if (accountAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(accountAmountDecimals))
+        val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
+            amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
         }
-        val amtFormatter = remember { java.text.DecimalFormat("#,##0.00") }
+        val amtFormatter = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
         val dateFormatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         var expandedAccountNoteIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
         var allAccountNotesExpanded by remember { mutableStateOf(false) }
@@ -4227,7 +4260,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         // Recomputed live (not a frozen snapshot) so duplicating/editing/deleting a
         // transaction while this dialog is open updates the list immediately.
         val txList = overviewTransactions.filter { it.category.equals(cat.category.name, ignoreCase = true) }
-        val amtFormatter = remember { java.text.DecimalFormat("#,##0.00") }
+        val amtFormatter = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
         val dateFormatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         val txsWithNotesCat = txList.filter { userNoteFrom(it.note).isNotBlank() }
         val periodLabelA = formatAnalyticsPeriodLabel(rawMonthYear, timeFilter, anchorTime)
@@ -4498,11 +4531,12 @@ private fun AnalyticsOverviewSection(
     percentSuffix: String,
     emptyMessage: String,
     decimalPlaces: Int = 2,
+    indianFormat: Boolean = false,
     onCategoryTap: ((DisplayCategorySpend) -> Unit)? = null
 ) {
     val c = LocalAppColors.current
     var activeSectorIndex by remember(categoryTotals, totalLabel) { mutableStateOf(-1) }
-    val decFormat = remember(decimalPlaces) { DecimalFormat(if (decimalPlaces <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(decimalPlaces)) }
+    val decFormat = remember(decimalPlaces, indianFormat) { amountDecimalFormat(decimalPlaces, indianFormat) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(
@@ -4826,10 +4860,11 @@ private fun AnalyticsFlowSection(
     accent: Color,
     emptyMessage: String,
     decimalPlaces: Int = 2,
+    indianFormat: Boolean = false,
     onDayClick: ((AnalyticsFlowPoint) -> Unit)? = null
 ) {
     val c = LocalAppColors.current
-    val decFormat = remember(decimalPlaces) { DecimalFormat(if (decimalPlaces <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(decimalPlaces)) }
+    val decFormat = remember(decimalPlaces, indianFormat) { amountDecimalFormat(decimalPlaces, indianFormat) }
     val pointValues = remember(points, showIncome) {
         points.map { if (showIncome) it.income else it.expense }
     }
@@ -5115,10 +5150,11 @@ private fun AnalyticsFlowSection(
 private fun AnalyticsAccountSection(
     accountStats: List<AccountAnalyticsSummary>,
     decimalPlaces: Int = 2,
+    indianFormat: Boolean = false,
     onAccountTap: ((AccountAnalyticsSummary) -> Unit)? = null
 ) {
     val c = LocalAppColors.current
-    val decFormat = remember(decimalPlaces) { DecimalFormat(if (decimalPlaces <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(decimalPlaces)) }
+    val decFormat = remember(decimalPlaces, indianFormat) { amountDecimalFormat(decimalPlaces, indianFormat) }
     val maxActivity = accountStats.maxOfOrNull { maxOf(it.income, it.expense) }?.coerceAtLeast(1.0) ?: 1.0
     val yAxisValues = remember(maxActivity) {
         listOf(maxActivity, maxActivity * 0.66, maxActivity * 0.33, 0.0)
@@ -5916,8 +5952,9 @@ fun BudgetsScreen(
     val lookup = baseCategories.associateBy { it.name }
     val standardCategoriesList = categoryOrderKeys.mapNotNull { lookup[it] }
     val budgetAmountDecimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
-    val decFormat = remember(budgetAmountDecimals) {
-        DecimalFormat(if (budgetAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(budgetAmountDecimals))
+    val useIndianNumberFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(budgetAmountDecimals, useIndianNumberFormat) {
+        amountDecimalFormat(budgetAmountDecimals, useIndianNumberFormat)
     }
 
     LazyColumn(
@@ -6894,7 +6931,7 @@ fun BudgetsScreen(
 
     // ── Budget category detail popup ─────────────────────────────────────────
     showBudgetCategoryDetailFor?.let { cat ->
-        val amtFmt = remember { java.text.DecimalFormat("#,##0.00") }
+        val amtFmt = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
         val sdf = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         val categoryTxs = remember(cat.name, rawMonthYear, activeCategoryTypeTab, txs) {
             if (activeCategoryTypeTab == "EXPENSE") {
@@ -7528,6 +7565,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     val hiddenAccountIds by viewModel.hiddenAccountIds.collectAsStateWithLifecycle()
     val smsBlocklistPatterns by viewModel.smsBlocklistPatterns.collectAsStateWithLifecycle()
     val accountAmountDecimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val useIndianNumberFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
     val walletsBalances = computeWalletBalances(txs, accounts, carryOverPreviousAmount)
 
     var showTransferDialog by remember { mutableStateOf(false) }
@@ -7536,8 +7574,8 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     var showAccountCenterSettings by remember { mutableStateOf(false) }
     var showAllAccountsInfo by remember { mutableStateOf(false) }
 
-    val decFormat = remember(accountAmountDecimals) {
-        DecimalFormat(if (accountAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(accountAmountDecimals))
+    val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
+        amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
     }
 
     val activeAccounts = accounts.filter { !hiddenAccountIds.contains(it.id) }
@@ -7586,6 +7624,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     hiddenAccountIds = hiddenAccountIds,
                     showCreditCardDetails = showCreditCardDetails,
                     accountAmountDecimals = accountAmountDecimals,
+                    useIndianNumberFormat = useIndianNumberFormat,
                     walletsBalances = walletsBalances,
                     smsBlocklistPatterns = smsBlocklistPatterns,
                     blockedSmsAccountIds = blockedSmsAccountIds,
@@ -7846,7 +7885,11 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                     val useLimitBalance = acc.type == "CREDIT_CARD"
                                         && acc.showCreditLimitBalance
                                         && acc.creditLimit > 0
-                                    val primaryBal = if (useLimitBalance) acc.availableLimit - acc.creditLimit else bal
+                                    val primaryBalRaw = if (useLimitBalance) acc.availableLimit - acc.creditLimit else bal
+                                    // Snap near-zero floating-point residue (e.g. -0.004 from
+                                    // repeated delta adjustments) to exactly 0 — otherwise it
+                                    // displays as "-₹0.00" in red despite reading as "paid off".
+                                    val primaryBal = if (kotlin.math.abs(primaryBalRaw) < 0.01) 0.0 else primaryBalRaw
                                     Text(
                                         decFormat.format(primaryBal),
                                         fontWeight = FontWeight.ExtraBold,
@@ -12817,6 +12860,7 @@ fun AccountCenterSettingsDialog(
     hiddenAccountIds: Set<String>,
     showCreditCardDetails: Boolean,
     accountAmountDecimals: Int,
+    useIndianNumberFormat: Boolean,
     walletsBalances: Map<String, Double>,
     smsBlocklistPatterns: Set<String>,
     blockedSmsAccountIds: Set<String>,
@@ -12831,8 +12875,8 @@ fun AccountCenterSettingsDialog(
         uncheckedThumbColor = c.textSecondary,
         uncheckedTrackColor = c.divider
     )
-    val amountDecFormat = remember(accountAmountDecimals) {
-        DecimalFormat(if (accountAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(accountAmountDecimals))
+    val amountDecFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
+        amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
     }
 
     AdaptiveEditorDialog(
@@ -12873,6 +12917,25 @@ fun AccountCenterSettingsDialog(
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                Text("NUMBER FORMAT", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, letterSpacing = 0.8.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(true to "1,00,000 (Indian)", false to "100,000 (Global)").forEach { (indian, label) ->
+                        val sel = useIndianNumberFormat == indian
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(if (sel) c.accent.copy(alpha = 0.15f) else Color.Transparent, RoundedCornerShape(8.dp))
+                                .border(1.dp, if (sel) c.accent else c.text.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
+                                .clickable { viewModel.setUseIndianNumberFormat(indian) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 12.sp, color = if (sel) c.accent else c.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 2.dp))
+                        }
+                    }
+                }
             }
             HorizontalDivider(color = c.divider)
 
@@ -12903,8 +12966,13 @@ fun AccountCenterSettingsDialog(
                     }
                     Spacer(Modifier.width(10.dp))
                     Text(acc.name, color = if (visible) c.text else c.textTertiary, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // Same CC limit-based balance + near-zero snapping as the account card
+                    // list — otherwise a paid-off card still showed a stray "-₹0.00" here.
+                    val useLimitBalanceSettings = acc.type == "CREDIT_CARD" && acc.showCreditLimitBalance && acc.creditLimit > 0
+                    val settingsBalRaw = if (useLimitBalanceSettings) acc.availableLimit - acc.creditLimit else (walletsBalances[acc.name] ?: acc.balance)
+                    val settingsBal = if (kotlin.math.abs(settingsBalRaw) < 0.01) 0.0 else settingsBalRaw
                     Text(
-                        amountDecFormat.format(walletsBalances[acc.name] ?: acc.balance),
+                        amountDecFormat.format(settingsBal),
                         color = if (visible) c.textSecondary else c.textTertiary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,

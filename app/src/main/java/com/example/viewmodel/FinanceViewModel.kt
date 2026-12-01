@@ -219,6 +219,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putBoolean("use_indian_number_format", v).apply()
     }
 
+    // ── Credit Cards section view mode — true = "Available", false = "Outstanding" ──
+    // Persisted so the choice survives navigating away/back and app restarts.
+    private val _ccAvailableViewMode = MutableStateFlow(prefs.getBoolean("cc_available_view_mode", true))
+    val ccAvailableViewMode: StateFlow<Boolean> = _ccAvailableViewMode.asStateFlow()
+    fun setCcAvailableViewMode(v: Boolean) {
+        _ccAvailableViewMode.value = v
+        prefs.edit().putBoolean("cc_available_view_mode", v).apply()
+    }
+
     // ── Balance sync scan toggle ───────────────────────────────────────────────
     // Previously user-toggleable from the Auto-Scan Hub screen; now always on by default
     // with no UI opt-out (kept as a StateFlow, rather than replacing every `enableBalanceSync
@@ -1017,8 +1026,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         add("${account.name} Last 4 digits: ${previousAccount.lastFour ?: "—"} → ${account.lastFour ?: "—"}")
                     if (Math.abs(previousAccount.creditLimit - account.creditLimit) > 0.01)
                         add("${account.name} Credit Limit: ₹${String.format("%.2f", previousAccount.creditLimit)} → ₹${String.format("%.2f", account.creditLimit)}")
-                    if (previousAccount.showCreditLimitBalance != account.showCreditLimitBalance)
-                        add("${account.name} Limit-Based Balance: ${previousAccount.showCreditLimitBalance} → ${account.showCreditLimitBalance}")
                     if (previousAccount.iconName != account.iconName)
                         add("${account.name} Icon: ${previousAccount.iconName ?: "default"} → ${account.iconName ?: "default"}")
                 }
@@ -1264,6 +1271,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun showToast(message: String) {
         viewModelScope.launch { _toastMessage.emit(message) }
     }
+
+    // Fires only when [updateTransaction] actually changed a field — the root composable
+    // collects this to show the same fullscreen tick + chime used for a new transaction,
+    // instead of a toast that fired even when nothing was edited.
+    private val _transactionUpdatedEvent = MutableSharedFlow<Unit>()
+    val transactionUpdatedEvent = _transactionUpdatedEvent.asSharedFlow()
 
     // ── In-app notification centre ─────────────────────────────────────────────
     private fun loadPersistedNotifications(): List<AppNotification> = try {
@@ -1762,9 +1775,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val projectedAfterEdit = allTransactions.value.map { if (it.id == tx.id) tx else it }
             maybeNotifyBudgetAlert(tx, projectedAfterEdit)
             if (oldTx != null) checkBudgetAfterReduction(oldTx.category, oldTx.timestamp, projectedAfterEdit)
-            if (!markingAsDuplicate) _toastMessage.emit("Updated transaction details")
 
-            // Build a human-readable diff notification for what actually changed.
+            // Build a human-readable diff of what actually changed — also used to decide
+            // whether to surface any "updated" feedback at all, instead of always firing a
+            // toast even when the user saved without editing a single field.
             if (oldTx != null && !markingAsDuplicate) {
                 val sdf = SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault())
                 val changes = buildList<String> {
@@ -1783,6 +1797,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
                 if (changes.isNotEmpty()) {
                     addNotification("Transaction Updated", "${tx.title}: ${changes.joinToString("; ")}")
+                    // Same fullscreen tick + chime as a new transaction save, instead of a toast
+                    // — and only when a field actually changed, not on every "Save" tap.
+                    _transactionUpdatedEvent.emit(Unit)
                 }
             }
         }

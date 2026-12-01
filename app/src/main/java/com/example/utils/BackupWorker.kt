@@ -49,6 +49,8 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                         put("name", acc.name); put("type", acc.type)
                         put("lastFour", acc.lastFour ?: JSONObject.NULL)
                         put("creditLimit", acc.creditLimit); put("balance", acc.balance)
+                        put("availableLimit", acc.availableLimit)
+                        put("sharedLimitGroupId", acc.sharedLimitGroupId ?: JSONObject.NULL)
                     })
                 }
             }

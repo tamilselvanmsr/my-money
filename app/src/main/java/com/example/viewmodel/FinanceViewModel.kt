@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.computeWalletBalances
 import com.example.data.*
 import com.example.utils.ExcelExporter
 import com.example.utils.PdfExporter
@@ -42,7 +43,14 @@ data class AppNotification(
     val title: String,
     val message: String,
     val timestamp: Long = System.currentTimeMillis(),
-    val isRead: Boolean = false
+    val isRead: Boolean = false,
+    // Set only for "Balance Sync" notifications — the exact account/timestamp/delta of the
+    // underlying Balance Sync transaction, so the "Create missing entry" action can target it
+    // precisely instead of fuzzy-matching by parsing the displayed amount back out of
+    // [message] (which broke when several syncs for the same account landed close together).
+    val refAccountName: String? = null,
+    val refSyncTimestamp: Long? = null,
+    val refDeltaAmount: Double? = null
 )
 
 /**
@@ -75,6 +83,19 @@ private data class PendingTxItem(
     val parsedAvailableLimit: Double?,
     val parsedAccountRef: String?,
     val parsedAvailableBalance: Double? = null
+)
+
+/** An inline Balance Sync (from an expense/income SMS that also carries an "Avl bal") deferred
+ *  until after ALL of Pass 1's regular transactions are inserted, then replayed oldest-first —
+ *  Pass 1 itself iterates SMS in inbox order (newest first), so creating each sync immediately
+ *  compared the reported balance against an incomplete picture whenever an older SMS for the
+ *  same account hadn't been processed yet, producing a wildly wrong "unexplained" delta. */
+private data class PendingInlineSync(
+    val account: Account,
+    val reportedBalance: Double,
+    val timestamp: Long,
+    val smsBody: String,
+    val sender: String
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -217,6 +238,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun setUseIndianNumberFormat(v: Boolean) {
         _useIndianNumberFormat.value = v
         prefs.edit().putBoolean("use_indian_number_format", v).apply()
+    }
+
+    // ── Credit Cards section view mode — true = "Available", false = "Outstanding" ──
+    // Persisted so the choice survives navigating away/back and app restarts.
+    private val _ccAvailableViewMode = MutableStateFlow(prefs.getBoolean("cc_available_view_mode", true))
+    val ccAvailableViewMode: StateFlow<Boolean> = _ccAvailableViewMode.asStateFlow()
+    fun setCcAvailableViewMode(v: Boolean) {
+        _ccAvailableViewMode.value = v
+        prefs.edit().putBoolean("cc_available_view_mode", v).apply()
     }
 
     // ── Balance sync scan toggle ───────────────────────────────────────────────
@@ -480,6 +510,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     repository.deleteTransaction(tx.id); n++
                 }
             }
+            if (n > 0) playDeleteSound()
             _toastMessage.emit(if (n > 0) "Deleted $n transaction(s) matching blocklist." else "No matching transactions found.")
         }
     }
@@ -1017,8 +1048,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         add("${account.name} Last 4 digits: ${previousAccount.lastFour ?: "—"} → ${account.lastFour ?: "—"}")
                     if (Math.abs(previousAccount.creditLimit - account.creditLimit) > 0.01)
                         add("${account.name} Credit Limit: ₹${String.format("%.2f", previousAccount.creditLimit)} → ₹${String.format("%.2f", account.creditLimit)}")
-                    if (previousAccount.showCreditLimitBalance != account.showCreditLimitBalance)
-                        add("${account.name} Limit-Based Balance: ${previousAccount.showCreditLimitBalance} → ${account.showCreditLimitBalance}")
                     if (previousAccount.iconName != account.iconName)
                         add("${account.name} Icon: ${previousAccount.iconName ?: "default"} → ${account.iconName ?: "default"}")
                 }
@@ -1265,6 +1294,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { _toastMessage.emit(message) }
     }
 
+    // Fires only when [updateTransaction] actually changed a field — the root composable
+    // collects this to show the same fullscreen tick + chime used for a new transaction,
+    // instead of a toast that fired even when nothing was edited.
+    private val _transactionUpdatedEvent = MutableSharedFlow<Unit>()
+    val transactionUpdatedEvent = _transactionUpdatedEvent.asSharedFlow()
+
     // ── In-app notification centre ─────────────────────────────────────────────
     private fun loadPersistedNotifications(): List<AppNotification> = try {
         val json = prefs.getString("app_notifications_json", null) ?: return emptyList()
@@ -1276,7 +1311,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 title     = o.getString("title"),
                 message   = o.getString("message"),
                 timestamp = o.getLong("timestamp"),
-                isRead    = o.optBoolean("isRead", false)
+                isRead    = o.optBoolean("isRead", false),
+                refAccountName  = if (o.isNull("refAccountName")) null else o.optString("refAccountName").ifBlank { null },
+                refSyncTimestamp = if (o.has("refSyncTimestamp") && !o.isNull("refSyncTimestamp")) o.optLong("refSyncTimestamp") else null,
+                refDeltaAmount  = if (o.has("refDeltaAmount") && !o.isNull("refDeltaAmount")) o.optDouble("refDeltaAmount") else null
             )
         }
         // Repair any duplicate ids already on disk from before ids were made
@@ -1303,6 +1341,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 arr.put(org.json.JSONObject().apply {
                     put("id", n.id); put("title", n.title); put("message", n.message)
                     put("timestamp", n.timestamp); put("isRead", n.isRead)
+                    put("refAccountName", n.refAccountName ?: org.json.JSONObject.NULL)
+                    put("refSyncTimestamp", n.refSyncTimestamp ?: org.json.JSONObject.NULL)
+                    put("refDeltaAmount", n.refDeltaAmount ?: org.json.JSONObject.NULL)
                 })
             }
             prefs.edit().putString("app_notifications_json", arr.toString()).apply()
@@ -1312,10 +1353,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val _notifications = MutableStateFlow<List<AppNotification>>(loadPersistedNotifications())
     val notifications: StateFlow<List<AppNotification>> = _notifications.asStateFlow()
 
-    fun addNotification(title: String, message: String) {
+    fun addNotification(title: String, message: String, refAccountName: String? = null, refSyncTimestamp: Long? = null, refDeltaAmount: Double? = null) {
         try {
             _notifications.update { prev ->
-                val updated = listOf(AppNotification(id = nextNotificationId(), title = title, message = message)) + prev
+                val updated = listOf(AppNotification(id = nextNotificationId(), title = title, message = message, refAccountName = refAccountName, refSyncTimestamp = refSyncTimestamp, refDeltaAmount = refDeltaAmount)) + prev
                 val capped = updated.take(200)
                 persistNotifications(capped)
                 capped
@@ -1329,6 +1370,17 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _notifications.value = emptyList()
         prefs.edit().remove("app_notifications_json").apply()
         playDeleteSound()
+    }
+    /** Called from MainActivity.onResume (alongside mergeReceiverFingerprints) — SmsReceiver
+     *  writes new notifications straight to SharedPreferences since it runs outside this
+     *  ViewModel's lifecycle, so they were otherwise invisible in the bell panel (and the
+     *  "create missing entry" prompt) until the app's whole process was restarted. */
+    fun refreshNotificationsFromPrefs() {
+        val onDisk = loadPersistedNotifications()
+        val knownIds = _notifications.value.mapTo(mutableSetOf()) { it.id }
+        val newOnes = onDisk.filter { it.id !in knownIds }
+        if (newOnes.isEmpty()) return
+        _notifications.update { prev -> (newOnes + prev).sortedByDescending { it.timestamp } }
     }
     fun deleteNotification(id: Long) {
         _notifications.update { list -> list.filter { it.id != id }.also { persistNotifications(it) } }
@@ -1463,6 +1515,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         put("type", acc.type)
                         put("lastFour", acc.lastFour ?: JSONObject.NULL)
                         put("creditLimit", acc.creditLimit)
+                        put("availableLimit", acc.availableLimit)
+                        put("sharedLimitGroupId", acc.sharedLimitGroupId ?: JSONObject.NULL)
                         put("balance", acc.balance)
                     })
                 }
@@ -1677,8 +1731,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 timestamp = timestamp
             )
             repository.insertTransaction(tx)
-            // Keep CC availableLimit in sync with manual transactions
-            adjustCcAvailableLimit(note, amount, type, reverse = false, txTimestamp = timestamp)
             maybeNotifyBudgetAlert(tx, allTransactions.value + tx)
             // Mark as newly-added so the Records list shows the same "NEW" badge used for
             // freshly-imported SMS transactions — manual entries deserve the same cue.
@@ -1738,22 +1790,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun updateTransaction(tx: TransactionEntry, applyToSameMerchant: Boolean = false) {
         viewModelScope.launch {
             val oldTx = allTransactions.value.find { it.id == tx.id }
-            // Marking a transaction as DUPLICATE only means "ignore its income/expense effect"
-            // (computeWalletBalances already excludes DUPLICATE type from wallet totals) — it
-            // must NOT also reverse the CC available limit. That limit is often set directly
-            // from an authoritative CC Payment/Summary SMS value (not just a computed delta),
-            // so subtracting the transaction's amount from it here was wrongly rolling back an
-            // otherwise-correct available limit whenever a CC Payment record got marked duplicate.
+            // Marking a transaction as DUPLICATE (or any other field edit) only changes how
+            // computeWalletBalances treats it — CC Available/Outstanding is derived entirely
+            // from that computed balance (see AccountScreen's ccUsedAmt), not a separately
+            // tracked field, so there is nothing to reverse/reapply here either way.
             val markingAsDuplicate = tx.type == "DUPLICATE" && oldTx?.type != "DUPLICATE"
+            repository.updateTransaction(tx)
             if (markingAsDuplicate) {
-                repository.updateTransaction(tx)
                 _toastMessage.emit("Marked as Duplicate")
                 addNotification("Marked as Duplicate", "${tx.title}: ₹${String.format("%.2f", tx.amount)} excluded from totals")
-            } else {
-                // Reverse old CC limit effect, then apply new one after update
-                if (oldTx != null) adjustCcAvailableLimit(oldTx.note, oldTx.amount, oldTx.type, reverse = true, txTimestamp = oldTx.timestamp)
-                repository.updateTransaction(tx)
-                adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
             }
             // Auto-categorize all transactions with the same payee title (only when user opts in)
             if (applyToSameMerchant && tx.category.isNotBlank() && tx.title.isNotBlank()) {
@@ -1762,9 +1807,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val projectedAfterEdit = allTransactions.value.map { if (it.id == tx.id) tx else it }
             maybeNotifyBudgetAlert(tx, projectedAfterEdit)
             if (oldTx != null) checkBudgetAfterReduction(oldTx.category, oldTx.timestamp, projectedAfterEdit)
-            if (!markingAsDuplicate) _toastMessage.emit("Updated transaction details")
 
-            // Build a human-readable diff notification for what actually changed.
+            // Build a human-readable diff of what actually changed — also used to decide
+            // whether to surface any "updated" feedback at all, instead of always firing a
+            // toast even when the user saved without editing a single field.
             if (oldTx != null && !markingAsDuplicate) {
                 val sdf = SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault())
                 val changes = buildList<String> {
@@ -1783,6 +1829,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
                 if (changes.isNotEmpty()) {
                     addNotification("Transaction Updated", "${tx.title}: ${changes.joinToString("; ")}")
+                    // Same fullscreen tick + chime as a new transaction save, instead of a toast
+                    // — and only when a field actually changed, not on every "Save" tap.
+                    _transactionUpdatedEvent.emit(Unit)
                 }
             }
         }
@@ -1794,7 +1843,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val copy = tx.copy(id = 0, timestamp = tx.timestamp + 60_000L)
             repository.insertTransaction(copy)
-            adjustCcAvailableLimit(copy.note, copy.amount, copy.type, reverse = false, txTimestamp = copy.timestamp)
             maybeNotifyBudgetAlert(copy, allTransactions.value + copy)
             _toastMessage.emit("Duplicated: ${copy.title}")
             addNotification("Transaction Duplicated", "${copy.title}: \u20b9${String.format("%.2f", copy.amount)}")
@@ -1803,9 +1851,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteTransaction(txId: Int) {
         viewModelScope.launch {
-            // Reverse CC limit effect before deleting
             val tx = allTransactions.value.find { it.id == txId }
-            if (tx != null) adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = true, txTimestamp = tx.timestamp)
 
             // A CC Summary's "Balance Sync" snapshot carries the account's creditLimit/
             // availableLimit as note tags (see ccSnapshotTags) because those fields live on
@@ -1938,11 +1984,17 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // Export to CSV
     fun getExcelData(): ByteArray {
-        return ExcelExporter.exportToExcelBytes(allTransactions.value, allAccounts.value, allCustomCategories.value)
+        return ExcelExporter.exportToExcelBytes(
+            allTransactions.value, allAccounts.value, allCustomCategories.value,
+            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value
+        )
     }
 
     fun getPdfData(): ByteArray {
-        return PdfExporter.exportToPdfBytes(allTransactions.value, allAccounts.value, allCustomCategories.value)
+        return PdfExporter.exportToPdfBytes(
+            allTransactions.value, allAccounts.value, allCustomCategories.value,
+            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value
+        )
     }
 
     // Cloud Synchronization Simulation (Simulates encrypted backup to cloud storage)
@@ -2100,6 +2152,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     //   the expense SMS explicitly mentions the income account's last 4 digits
                     //   (e.g. "to the credit of A/c XXXXX9553") AND a bank-channel keyword.
                     val usedInPass1 = mutableSetOf<Int>()
+                    val pendingInlineSyncs = mutableListOf<PendingInlineSync>()
                     for (i in pendingPass1.indices) {
                         if (i in usedInPass1) continue
                         val item = pendingPass1[i]
@@ -2184,26 +2237,37 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             }
                             // If the SMS also reported an available balance (e.g. "Avl bal INR 30,210.12")
                             // for ANY transaction type (income or expense), create a Balance Sync snapshot.
+                            // Deferred (see PendingInlineSync) so it's replayed oldest-first after Pass 1,
+                            // not in SMS-inbox (newest-first) order.
                             if (item.parsedAvailableBalance != null && item.parsedAccountRef != null) {
                                 val txAcct = repository.getAccountByLastFour(item.parsedAccountRef)
                                 if (txAcct != null && txAcct.type != "CREDIT_CARD") {
-                                    val bsTs = item.tx.timestamp + 1L
-                                    if (createBalanceAdjustIfNeeded(
-                                        txAcct, item.parsedAvailableBalance,
-                                        bsTs,
-                                        item.tx.smsBody ?: "", item.tx.smsSender ?: "",
-                                        projectedTransactions
-                                    )) {
-                                        newImportedFingerprints.add("Balance Sync|${item.parsedAvailableBalance}|BALANCE_UPDATE|$bsTs")
-                                    }
+                                    pendingInlineSyncs.add(
+                                        PendingInlineSync(txAcct, item.parsedAvailableBalance, item.tx.timestamp + 1L, item.tx.smsBody ?: "", item.tx.smsSender ?: "")
+                                    )
                                 }
                             }
                             matchedCount++
                         }
                     }
 
+                    // Replay deferred inline Balance Syncs oldest-first so each one's "unexplained
+                    // delta" is computed against every earlier same-account transaction from this
+                    // scan, regardless of the order their source SMS appeared in the inbox.
+                    for (sync in pendingInlineSyncs.sortedBy { it.timestamp }) {
+                        if (createBalanceAdjustIfNeeded(
+                            sync.account, sync.reportedBalance, sync.timestamp, sync.smsBody, sync.sender, projectedTransactions
+                        )) {
+                            newImportedFingerprints.add("Balance Sync|${sync.reportedBalance}|BALANCE_UPDATE|${sync.timestamp}")
+                        }
+                    }
+
                     // ── PASS 2: balance updates (all accounts now in DB) ───────────────────
-                    for ((body, sender, smsDate) in deferredBalanceSms) {
+                    // Sorted oldest-first — `allRawSms`/`deferredBalanceSms` are in SMS-inbox
+                    // order (DATE DESC), so without this a later sync's delta would be computed
+                    // BEFORE an earlier same-account sync was even applied, comparing against a
+                    // stale anchor and showing the same wrong "unexplained" delta on every one.
+                    for ((body, sender, smsDate) in deferredBalanceSms.sortedBy { it.third }) {
                         val parsed = SmsParser.parseOffline(body, sender, smsDate) ?: continue
                         val targetTime = parsed.parsedTimestamp ?: smsDate
                         val isCcSummary = parsed.totalCreditLimit != null
@@ -2445,10 +2509,28 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         // Check + replace/insert run inside one Room transaction (see
         // FinanceDao.upsertBalanceSync) so a concurrent import path racing to write the same
         // snapshot can't slip past this check and create a duplicate Balance Sync row.
-        // Delta is computed against the account's true last-known balance — a bank Balance
-        // Sync OR a manual Balance Adjustment, whichever is most recent — not just the last
-        // bank sync, so a manual correction right before a new sync isn't silently ignored.
+        // The delta shown in the notification is the UNEXPLAINED portion of the change —
+        // reportedBalance minus the balance computeWalletBalances would already predict for
+        // this account right before this sync (prior snapshot + every income/expense/transfer
+        // since). Comparing straight against the previous snapshot's raw amount (the old way)
+        // double-counted every transaction that happened in between, so routine spending showed
+        // up as a huge "delta" even though it was already tracked.
+        // Some callers seed `projectedTransactions` from `allTransactions.value` at the start of
+        // a whole scan and append to it as they go (so it's already complete on its own); others
+        // pass a short-lived, un-seeded list that only holds what THIS single call just inserted
+        // (relying on `allTransactions.value` for all prior history). Fingerprint-dedup the merge
+        // instead of assuming either shape, so a transaction already reflected in the live
+        // `allTransactions` StateFlow isn't ALSO double-counted via `projectedTransactions`.
         val prevSnap = repository.getLatestBalanceAnchorAmount(account.name)
+        val expectedBalance = if (prevSnap != null) {
+            fun fp(t: TransactionEntry) = "${t.title}|${t.amount}|${t.type}|${t.timestamp}"
+            val projectedFps = projectedTransactions.mapTo(mutableSetOf()) { fp(it) }
+            val combined = allTransactions.value.filter { fp(it) !in projectedFps } + projectedTransactions
+            computeWalletBalances(
+                combined.filter { it.timestamp < timestamp },
+                listOf(account), true, false
+            )[account.name] ?: prevSnap
+        } else null
         val tx = TransactionEntry(
             title = "Balance Sync",
             amount = reportedBalance,
@@ -2463,18 +2545,58 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         if (!inserted) return false
 
         projectedTransactions.add(tx)
-        val deltaTxt = if (prevSnap != null) {
-            val delta = reportedBalance - prevSnap
+        val delta = if (expectedBalance != null) reportedBalance - expectedBalance else null
+        val deltaTxt = if (delta != null) {
             val sign = if (delta >= 0) "+" else "-"
             " (${sign}\u20b9${String.format("%.2f", kotlin.math.abs(delta))})"
         } else ""
-        addNotification("Balance Sync", "${account.name}: \u20b9${String.format("%.2f", reportedBalance)}$deltaTxt")
+        addNotification(
+            "Balance Sync", "${account.name}: \u20b9${String.format("%.2f", reportedBalance)}$deltaTxt",
+            refAccountName = account.name, refSyncTimestamp = timestamp, refDeltaAmount = delta
+        )
         // notificationOverride (e.g. "CC Limits Updated") is additional context, not a
         // replacement — CC accounts still get the Balance Sync delta notification above.
         if (notificationOverride != null) {
             addNotification(notificationOverride.first, notificationOverride.second)
         }
         return true
+    }
+
+    /** Creates an adjustment transaction for the "unexplained" delta shown in a Balance Sync
+     *  notification — used when the user taps the notification's "Create missing entry" action
+     *  to reconcile a gap the app couldn't otherwise account for (e.g. a transaction SMS that
+     *  was never received/parsed). Positive delta = unexplained extra money → INCOME;
+     *  negative = unexplained shortfall → EXPENSE. Dated just BEFORE [syncTimestamp] (the actual
+     *  Balance Sync this delta came from) — where the real-world mismatch occurred — not today. */
+    fun createBalanceSyncAdjustmentTransaction(accountName: String, delta: Double, syncTimestamp: Long) {
+        viewModelScope.launch {
+            if (kotlin.math.abs(delta) < 0.01) return@launch
+            val adjTimestamp = syncTimestamp - 1000L
+            // Same (account, timestamp, type) is always produced for the same sync mismatch —
+            // re-clicking "Create missing entry" on a notification that was already actioned
+            // must not insert a second copy.
+            val alreadyExists = allTransactions.value.any {
+                it.title == "Balance Sync Adjustment" && it.timestamp == adjTimestamp && it.getAccountName() == accountName
+            }
+            if (alreadyExists) {
+                _toastMessage.emit("Already recorded for $accountName — no duplicate created.")
+                return@launch
+            }
+            val isIncome = delta > 0
+            val tx = TransactionEntry(
+                title = "Balance Sync Adjustment",
+                amount = kotlin.math.abs(delta),
+                category = if (isIncome) ExpenseCategory.INCOME_OTHERS.name else ExpenseCategory.OTHERS.name,
+                type = if (isIncome) "INCOME" else "EXPENSE",
+                timestamp = adjTimestamp,
+                note = "[Acc: $accountName]"
+            )
+            repository.insertTransaction(tx)
+            playScanCompleteSound()
+            _toastMessage.emit(
+                "Created \u20b9${String.format("%.2f", kotlin.math.abs(delta))} ${if (isIncome) "income" else "expense"} adjustment for $accountName."
+            )
+        }
     }
 
     fun analyzePastedSms(
@@ -3089,6 +3211,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         type = obj.getString("type"),
                         lastFour = if (obj.isNull("lastFour")) null else obj.optString("lastFour").ifBlank { null },
                         creditLimit = obj.optDouble("creditLimit", 0.0),
+                        availableLimit = obj.optDouble("availableLimit", 0.0),
+                        sharedLimitGroupId = if (obj.isNull("sharedLimitGroupId")) null else obj.optString("sharedLimitGroupId").ifBlank { null },
                         balance = obj.optDouble("balance", 0.0)
                     ))
                     accountsRestored++
@@ -3163,6 +3287,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
             _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
             addNotification("Backup Restored", "Merged +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
+            playScanCompleteSound()
             withContext(Dispatchers.Main) { onComplete(true, null) }
         } catch (e: Exception) {
             Log.e(TAG, "restoreFromJsonContent failed: ${e.message}", e)
@@ -3251,6 +3376,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             }
             _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
             addNotification("Backup Restored", "Merged +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
+            playScanCompleteSound()
             withContext(Dispatchers.Main) { onComplete(true, null) }
         } catch (e: Exception) {
             Log.e(TAG, "restoreFromCsvLines failed: ${e.message}", e)

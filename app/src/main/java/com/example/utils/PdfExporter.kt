@@ -6,12 +6,15 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import androidx.compose.ui.graphics.toArgb
+import com.example.amountDecimalFormat
+import com.example.computeWalletBalances
 import com.example.data.CategoryResolver
 import com.example.data.Account
 import com.example.data.CustomCategory
 import com.example.data.TransactionEntry
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -41,11 +44,19 @@ object PdfExporter {
     private val C_WHITE    = Color.WHITE
     private val C_DIVIDER  = Color.parseColor("#CBD5E1")
 
+    // Set at the start of every export call from the caller's number-format preferences —
+    // [fmtAmt] reads this so every amount in the PDF (cards, tables, summaries) matches the
+    // in-app Indian/Global grouping and decimal-places settings instead of a hardcoded format.
+    private var amtFormat = amountDecimalFormat(2, false)
+
     fun exportToPdfBytes(
         transactions: List<TransactionEntry>,
         accounts: List<Account>,
-        customCategories: List<CustomCategory>
+        customCategories: List<CustomCategory>,
+        decimals: Int = 2,
+        indianFormat: Boolean = false
     ): ByteArray {
+        amtFormat = amountDecimalFormat(decimals, indianFormat)
         // ─── Build monthly data ──────────────────────────────────────────────
         val monthFormat = SimpleDateFormat("yyyy-MM", Locale.getDefault())
         val dateFormat  = SimpleDateFormat("dd MMM yy", Locale.getDefault())
@@ -62,12 +73,31 @@ object PdfExporter {
         val grandExp = allTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
 
         val sections = mutableListOf<MonthlyPdfSection>()
-        var carryOver = 0.0
+        // Opening/closing balances are the REAL net wallet balance (via the same logic used
+        // everywhere else in the app — honors each account's base balance, BALANCE_UPDATE
+        // syncs, and TRANSFERs), not just a running sum of this period's income minus expense.
+        // The latter silently diverges from reality whenever a manual balance sync/adjustment
+        // ever touched an account, since none of that is captured by INCOME/EXPENSE rows.
+        fun monthBounds(monthKey: String): Pair<Long, Long> {
+            val (y, m) = monthKey.split("-").map { it.toInt() }
+            val cal = Calendar.getInstance()
+            cal.clear()
+            cal.set(y, m - 1, 1, 0, 0, 0)
+            val start = cal.timeInMillis
+            cal.add(Calendar.MONTH, 1)
+            cal.add(Calendar.MILLISECOND, -1)
+            return start to cal.timeInMillis
+        }
+        fun netWalletBalanceAt(cutoff: Long): Double =
+            computeWalletBalances(transactions.filter { it.timestamp <= cutoff }, accounts, carryOverPreviousAmount = true, consolidate = false)
+                .values.sum()
         monthlyGroups.forEach { (month, monthTx) ->
             val inc = monthTx.filter { it.type == "INCOME" }.sumOf { it.amount }
             val exp = monthTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
             val net = inc - exp
-            val closing = carryOver + net
+            val (monthStart, monthEnd) = monthBounds(month)
+            val opening = netWalletBalanceAt(monthStart - 1)
+            val closing = netWalletBalanceAt(monthEnd)
             val expTx = monthTx.filter { it.type == "EXPENSE" }
             val totExp = expTx.sumOf { it.amount }
             val breakdown = expTx.groupBy { it.category }.map { (cat, entries) ->
@@ -81,9 +111,8 @@ object PdfExporter {
                     pct   = if (totExp > 0.0) entries.sumOf { it.amount } / totExp else 0.0
                 )
             }.sortedByDescending { it.total }
-            sections += MonthlyPdfSection(month, carryOver, inc, exp, net, closing,
+            sections += MonthlyPdfSection(month, opening, inc, exp, net, closing,
                 monthTx.sortedByDescending { it.timestamp }, breakdown)
-            carryOver = closing
         }
 
         // ─── PDF document state ───────────────────────────────────────────────
@@ -107,13 +136,15 @@ object PdfExporter {
         }
 
         // ─── COVER PAGE ───────────────────────────────────────────────────────
-        // Dark header band
-        cv.drawRect(0f, 0f, PW, 100f, p(C_BG_DARK))
-        cv.drawText("AutoLedger", M, 44f, paint(22f, C_WHITE, bold = true))
-        cv.drawText("Financial Report", M, 66f, paint(13f, C_ACCENT))
-        cv.drawText("Generated: ${tsFormat.format(Date())}", M, 86f, paint(9f, C_MUTED))
+        // Dark header band — title, subtitle and the generated date all share one row
+        // instead of three stacked lines.
+        cv.drawRect(0f, 0f, PW, 64f, p(C_BG_DARK))
+        val titlePaint = paint(20f, C_WHITE, bold = true)
+        cv.drawText("AutoLedger", M, 40f, titlePaint)
+        cv.drawText("Financial Report", M + titlePaint.measureText("AutoLedger") + 10f, 40f, paint(12f, C_ACCENT))
+        cv.drawText("Generated: ${tsFormat.format(Date())}", PW - M, 40f, paintRight(9f, C_MUTED))
 
-        y = 116f
+        y = 80f
 
         // Overall summary cards
         val cardW = (PW - M * 2 - 16f) / 3f
@@ -139,7 +170,11 @@ object PdfExporter {
         cv.drawText("Monthly Overview", M, y, paint(10f, C_BG_DARK, bold = true))
         y += 22f
         val colM = floatArrayOf(M, M + 90f, M + 200f, M + 310f, M + 420f)
-        drawTableHeader(cv, y, colM, arrayOf("Month", "Income", "Expense", "Net", "Grand Total"))
+        drawTableHeader(
+            cv, y, floatArrayOf(colM[0], colM[2] - 6f, colM[3] - 6f, colM[4] - 6f, PW - M - 6f),
+            arrayOf("Month", "Income", "Expense", "Net", "Grand Total"),
+            booleanArrayOf(false, true, true, true, true)
+        )
         y += 20f
 
         sections.sortedByDescending { it.month }.forEach { s ->
@@ -194,9 +229,15 @@ object PdfExporter {
             cv.drawText("Account Balances", M, y, paint(10f, C_BG_DARK, bold = true))
             y += 22f
             val colA = floatArrayOf(M, M + 185f, M + 290f, M + 400f)
-            drawTableHeader(cv, y, colA, arrayOf("Account", "Type", "Current Balance", "Income / Expense"))
+            drawTableHeader(
+                cv, y, floatArrayOf(colA[0], colA[1], colA[3] - 6f, PW - M - 6f),
+                arrayOf("Account", "Type", "Current Balance", "Income / Expense"),
+                booleanArrayOf(false, false, true, true)
+            )
             y += 20f
-            accounts.forEach { acc ->
+            // Bank Accounts, Credit Cards, Wallets, Cash — instead of the DB's alphabetical
+            // order — matching how the Accounts Center groups them in-app.
+            accounts.sortedBy { accountTypeSortOrder(it.type) }.forEach { acc ->
                 ensureSpace(16f)
                 val bal = computedBal[acc.name] ?: acc.balance
                 val balColor = if (bal >= 0) C_INC else C_EXP
@@ -258,7 +299,11 @@ object PdfExporter {
             y += 38f
 
             val txCols = floatArrayOf(M, M + 62f, M + 107f, M + 267f, M + 377f, M + 462f)
-            drawTableHeader(cv, y, txCols, arrayOf("Date", "Time", "Payee", "Wallet", "Category", "Amount"))
+            drawTableHeader(
+                cv, y, floatArrayOf(txCols[0], txCols[1], txCols[2], txCols[3], txCols[4], PW - M - 6f),
+                arrayOf("Date", "Time", "Payee", "Wallet", "Category", "Amount"),
+                booleanArrayOf(false, false, false, false, false, true)
+            )
             y += 20f
 
             s.transactions.forEachIndexed { idx, tx ->
@@ -356,10 +401,18 @@ object PdfExporter {
         }
     }
 
-    private fun drawTableHeader(canvas: Canvas, y: Float, cols: FloatArray, labels: Array<String>) {
+    // `cols[i]` is the LEFT edge for a normal column, but the RIGHT edge (matching exactly
+    // where that column's data cells are drawn) for any index flagged in `rightAlign` — so
+    // amount-column headers line up with the right-aligned numbers underneath them instead
+    // of sitting flush left while the values below sit flush right.
+    private fun drawTableHeader(canvas: Canvas, y: Float, cols: FloatArray, labels: Array<String>, rightAlign: BooleanArray = BooleanArray(labels.size)) {
         canvas.drawRect(M, y - 12f, PW - M, y + 4f, p(C_BG_MID))
         labels.forEachIndexed { i, label ->
-            canvas.drawText(label, cols[i] + 2f, y, paint(8.5f, C_WHITE, bold = true))
+            if (rightAlign.getOrElse(i) { false }) {
+                canvas.drawText(label, cols[i], y, paintRight(8.5f, C_WHITE, bold = true))
+            } else {
+                canvas.drawText(label, cols[i] + 2f, y, paint(8.5f, C_WHITE, bold = true))
+            }
         }
     }
 
@@ -396,11 +449,18 @@ object PdfExporter {
 
     // ─── Utilities ────────────────────────────────────────────────────────────
 
-    private fun fmtAmt(value: Double): String =
-        (if (value < 0) "-₹" else "₹") + "%,.2f".format(Locale.getDefault(), Math.abs(value))
+    private fun fmtAmt(value: Double): String = amtFormat.format(value)
 
     private fun trim(text: String, max: Int): String =
         if (text.length <= max) text else text.take(max - 1) + "…"
+
+    private fun accountTypeSortOrder(type: String): Int = when (type) {
+        "BANK", "DEBIT_CARD" -> 0
+        "CREDIT_CARD" -> 1
+        "WALLET" -> 2
+        "CASH" -> 3
+        else -> 4
+    }
 
     // ─── Data classes ─────────────────────────────────────────────────────────
 

@@ -87,6 +87,7 @@ class SmsReceiver : BroadcastReceiver() {
                                         if (creditLimit > 0) {
                                             val snapshot = availLimit - creditLimit  // negative = outstanding debt
                                             val prevSnap = dao.getLatestBalanceAnchorAmount(limitAcc.name)
+                                            val expectedBalance = computeExpectedBalanceBeforeSync(dao, limitAcc, prevSnap, timestampMillis)
                                             val snapTx = TransactionEntry(
                                                 title = "Balance Sync",
                                                 amount = snapshot,
@@ -102,15 +103,16 @@ class SmsReceiver : BroadcastReceiver() {
                                             // via a concurrent Scan Inbox run.
                                             if (dao.upsertBalanceSync(limitAcc.name, timestampMillis, snapTx)) {
                                                 saveReceiverFingerprint(context, "Balance Sync|$snapshot|BALANCE_UPDATE|$timestampMillis")
-                                                val deltaTxt = if (prevSnap != null) {
-                                                    val delta = snapshot - prevSnap
+                                                val delta = if (expectedBalance != null) snapshot - expectedBalance else null
+                                                val deltaTxt = if (delta != null) {
                                                     val sign = if (delta >= 0) "+" else "-"
                                                     " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
                                                 } else ""
                                                 appendPersistedNotification(
                                                     context,
                                                     "Balance Sync",
-                                                    "${limitAcc.name}: \u20b9${"%.2f".format(snapshot)}$deltaTxt"
+                                                    "${limitAcc.name}: \u20b9${"%.2f".format(snapshot)}$deltaTxt",
+                                                    refAccountName = limitAcc.name, refSyncTimestamp = timestampMillis, refDeltaAmount = delta
                                                 )
                                             }
                                         }
@@ -146,6 +148,7 @@ class SmsReceiver : BroadcastReceiver() {
                                         val snapshotBal = if (linkedAcc.type == "CREDIT_CARD" && linkedAcc.creditLimit > 0)
                                             bal - linkedAcc.creditLimit else bal
                                         val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
+                                        val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, targetTime)
                                         val snapTx = TransactionEntry(
                                             title = "Balance Sync",
                                             amount = snapshotBal,
@@ -161,15 +164,19 @@ class SmsReceiver : BroadcastReceiver() {
                                         // around the same time.
                                         if (dao.upsertBalanceSync(linkedAcc.name, targetTime, snapTx)) {
                                             saveReceiverFingerprint(context, "Balance Sync|$snapshotBal|BALANCE_UPDATE|$targetTime")
-                                            val deltaTxt = if (prevSnap != null) {
-                                                val delta = snapshotBal - prevSnap
+                                            val delta = if (expectedBalance != null) snapshotBal - expectedBalance else null
+                                            val deltaTxt = if (delta != null) {
                                                 val sign = if (delta >= 0) "+" else "-"
                                                 " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
                                             } else ""
+                                            // Message amount MUST match the stored tx.amount (snapshotBal, not the
+                                            // raw reported `bal`) so the app's "Create missing entry" prompt can
+                                            // find this exact Balance Sync transaction by its displayed amount.
                                             appendPersistedNotification(
                                                 context,
                                                 "Balance Sync",
-                                                "${linkedAcc.name}: \u20b9${String.format("%.2f", bal)}$deltaTxt"
+                                                "${linkedAcc.name}: \u20b9${String.format("%.2f", snapshotBal)}$deltaTxt",
+                                                refAccountName = linkedAcc.name, refSyncTimestamp = targetTime, refDeltaAmount = delta
                                             )
                                             withContext(Dispatchers.Main) {
                                     Toast.makeText(context, "AutoLedger: Balance ₹${String.format("%.2f", bal)} → ${linkedAcc.name}", Toast.LENGTH_LONG).show()
@@ -294,6 +301,7 @@ class SmsReceiver : BroadcastReceiver() {
                             if (balanceSyncEnabled && parsed.availableBalance != null && linkedAcc != null && linkedAcc.type != "CREDIT_CARD") {
                                 val bsTs = targetTime + 1L
                                 val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
+                                val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, bsTs)
                                 val snapTx = TransactionEntry(
                                     title = "Balance Sync",
                                     amount = parsed.availableBalance,
@@ -309,15 +317,16 @@ class SmsReceiver : BroadcastReceiver() {
                                 // around the same time.
                                 if (dao.upsertBalanceSync(linkedAcc.name, bsTs, snapTx)) {
                                     saveReceiverFingerprint(context, "Balance Sync|${parsed.availableBalance}|BALANCE_UPDATE|$bsTs")
-                                    val deltaTxt = if (prevSnap != null) {
-                                        val delta = parsed.availableBalance - prevSnap
+                                    val delta = if (expectedBalance != null) parsed.availableBalance - expectedBalance else null
+                                    val deltaTxt = if (delta != null) {
                                         val sign = if (delta >= 0) "+" else "-"
                                         " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
                                     } else ""
                                     appendPersistedNotification(
                                         context,
                                         "Balance Sync",
-                                        "${linkedAcc.name}: \u20b9${"%.2f".format(parsed.availableBalance)}$deltaTxt"
+                                        "${linkedAcc.name}: \u20b9${"%.2f".format(parsed.availableBalance)}$deltaTxt",
+                                        refAccountName = linkedAcc.name, refSyncTimestamp = bsTs, refDeltaAmount = delta
                                     )
                                 }
                             }
@@ -340,6 +349,20 @@ class SmsReceiver : BroadcastReceiver() {
         }
     }
 
+    /** The delta shown in a Balance Sync notification is the UNEXPLAINED portion of the change
+     *  — the reported balance minus what `computeWalletBalances` would already predict for this
+     *  account right before this sync (prior snapshot + every income/expense/transfer since),
+     *  mirroring FinanceViewModel.createBalanceAdjustIfNeeded so background auto-reads show the
+     *  same correct delta (and matching "Create missing entry" prompt) as a manual Scan Inbox. */
+    private suspend fun computeExpectedBalanceBeforeSync(dao: com.example.data.FinanceDao, account: Account, prevSnap: Double?, beforeTimestamp: Long): Double? {
+        if (prevSnap == null) return null
+        val txs = dao.getAllTransactions().first()
+        return com.example.computeWalletBalances(
+            txs.filter { it.timestamp < beforeTimestamp },
+            listOf(account), true, false
+        )[account.name] ?: prevSnap
+    }
+
     /** Appends a fingerprint to the SharedPrefs set that ViewModel reads on next resume. */
     private fun saveReceiverFingerprint(context: Context, fingerprint: String) {
         try {
@@ -354,8 +377,13 @@ class SmsReceiver : BroadcastReceiver() {
 
     /** Appends an in-app notification directly to the same SharedPrefs JSON array the
      * ViewModel's notification centre reads (`app_notifications_json`) — this receiver runs
-     * outside the ViewModel's lifecycle so it can't call `addNotification()` directly. */
-    private fun appendPersistedNotification(context: Context, title: String, message: String) {
+     * outside the ViewModel's lifecycle so it can't call `addNotification()` directly. The
+     * ref* fields mirror AppNotification's — set for "Balance Sync" so the app's "Create
+     * missing entry" action can target this exact sync without fuzzy-parsing [message]. */
+    private fun appendPersistedNotification(
+        context: Context, title: String, message: String,
+        refAccountName: String? = null, refSyncTimestamp: Long? = null, refDeltaAmount: Double? = null
+    ) {
         try {
             val prefs = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
             val existingJson = prefs.getString("app_notifications_json", null)
@@ -367,6 +395,9 @@ class SmsReceiver : BroadcastReceiver() {
                 put("message", message)
                 put("timestamp", System.currentTimeMillis())
                 put("isRead", false)
+                put("refAccountName", refAccountName ?: org.json.JSONObject.NULL)
+                put("refSyncTimestamp", refSyncTimestamp ?: org.json.JSONObject.NULL)
+                put("refDeltaAmount", refDeltaAmount ?: org.json.JSONObject.NULL)
             })
             for (i in 0 until minOf(existingArr.length(), 199)) merged.put(existingArr.getJSONObject(i))
             prefs.edit().putString("app_notifications_json", merged.toString()).apply()

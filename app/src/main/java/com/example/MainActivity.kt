@@ -82,6 +82,11 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -91,6 +96,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.TextUnit
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -235,6 +241,74 @@ fun amountDecimalFormat(decimals: Int, indianFormat: Boolean): DecimalFormat {
 fun plainAmountFormat(indianFormat: Boolean): DecimalFormat {
     val integerPart = if (indianFormat) "#,##,##0" else "#,##0"
     return DecimalFormat("$integerPart.00")
+}
+
+/** Shrinks a headline amount's font size as the formatted string gets longer, so large
+ * balances degrade gracefully instead of truncating into "...". */
+fun headlineAmountFontSize(formatted: String): TextUnit = when {
+    formatted.length > 15 -> 14.sp
+    formatted.length > 12 -> 17.sp
+    formatted.length > 9 -> 20.sp
+    else -> 22.sp
+}
+
+/** The decimal portion of a formatted amount — the LAST "." + digits run — unless it belongs
+ * to a compact unit-suffixed figure like "₹1.8K", "₹2.5L" or "₹1.0Cr" (or a percentage), where
+ * the lookahead rejects the match so the whole figure keeps one uniform size. */
+private val AMOUNT_DECIMAL_REGEX = Regex("""\.\d+(?![\d\p{L}%])""")
+
+/** Renders a formatted amount (e.g. "-₹1,00,000.00 extra") with its decimal portion at 0.6x
+ * the surrounding size and in a dimmed [decimalColor], so "1,00,000" reads as the prominent
+ * figure and ".00" sits smaller and quieter beside it, like most finance apps. Any sign/
+ * currency prefix and trailing suffix text keep the full size untouched, and compact values
+ * ("₹1.8K") are left as-is — see [AMOUNT_DECIMAL_REGEX]. */
+fun amountAnnotatedString(formatted: String, decimalScale: Float = 0.6f, decimalColor: Color = Color.Unspecified): AnnotatedString {
+    val match = AMOUNT_DECIMAL_REGEX.findAll(formatted).lastOrNull() ?: return AnnotatedString(formatted)
+    return buildAnnotatedString {
+        append(formatted.substring(0, match.range.first))
+        withStyle(SpanStyle(fontSize = decimalScale.em, color = decimalColor)) {
+            append(formatted.substring(match.range.first, match.range.last + 1))
+        }
+        append(formatted.substring(match.range.last + 1))
+    }
+}
+
+/** Drop-in replacement for `Text(formattedAmount, ...)` that shrinks and dims the decimal
+ * portion — see [amountAnnotatedString]. Accepts the same common styling params used across
+ * the app's amount displays. */
+@Composable
+fun AmountText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontSize: TextUnit = TextUnit.Unspecified,
+    fontWeight: FontWeight? = null,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+    textAlign: TextAlign? = null
+) {
+    // Resolved the same way Text() resolves its own color (explicit → text style → content
+    // color), so the dimmed decimals are always a faded version of the figure's actual color.
+    val styleColor = LocalTextStyle.current.color
+    val baseColor = when {
+        color != Color.Unspecified -> color
+        styleColor != Color.Unspecified -> styleColor
+        else -> LocalContentColor.current
+    }
+    val decimalColor = baseColor.copy(alpha = baseColor.alpha * 0.6f)
+    val annotated = remember(text, decimalColor) { amountAnnotatedString(text, decimalColor = decimalColor) }
+    Text(
+        text = annotated,
+        modifier = modifier,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        lineHeight = lineHeight,
+        maxLines = maxLines,
+        overflow = overflow,
+        textAlign = textAlign
+    )
 }
 
 /**
@@ -411,7 +485,7 @@ class MainActivity : FragmentActivity() {
             }
             val isFlatStyle by vm.isFlatStyle.collectAsStateWithLifecycle()
             val appColors = when (themeMode) {
-                "dark"     -> darkAppColors()
+                "dark"     -> darkAppColors(flat = isFlatStyle)
                 "forest"   -> forestAppColors()
                 "gold"     -> goldAppColors()
                 "jade"     -> jadeAppColors()
@@ -419,7 +493,7 @@ class MainActivity : FragmentActivity() {
                 "midnight" -> midnightAppColors()
                 "ocean"    -> oceanAppColors()
                 "light"    -> lightAppColors()
-                else       -> if (systemDark) darkAppColors() else lightAppColors()
+                else       -> if (systemDark) darkAppColors(flat = isFlatStyle) else lightAppColors()
             }.let { if (isFlatStyle) it.copy(isBorderless = true) else it }
             MyApplicationTheme(darkTheme = isDark) {
                 androidx.compose.runtime.CompositionLocalProvider(LocalAppColors provides appColors) {
@@ -764,6 +838,10 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     var showRestoreDialog by remember { mutableStateOf(false) }
     var showNotificationsPanel by remember { mutableStateOf(false) }
     var expandedNotificationIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    // Set when the user taps "Create missing entry" on a Balance Sync notification whose
+    // reported balance didn't match what the app's own transaction history predicted —
+    // (accountName, signed delta, notification timestamp) — triggers the confirm dialog below.
+    var pendingSyncAdjustment by remember { mutableStateOf<Triple<String, Double, Long>?>(null) }
 
     // Tapping a "Backup Completed/Failed" or "Budget Alert" system notification routes here —
     // jump to the relevant tab (and, for a budget, flag which category card to blink) instead
@@ -806,6 +884,14 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         }
     }
 
+    // A real edit to an existing transaction gets the same fullscreen tick + chime as a
+    // new transaction save, instead of a toast — fired only when a field actually changed.
+    LaunchedEffect(Unit) {
+        viewModel.transactionUpdatedEvent.collect {
+            showTransactionSavedOverlay = true
+        }
+    }
+
     // Periodically revoke Pro if a trial key has elapsed
     LaunchedEffect(Unit) {
         while (true) {
@@ -820,6 +906,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 viewModel.mergeReceiverFingerprints()
+                viewModel.refreshNotificationsFromPrefs()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1537,6 +1624,31 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                                 SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(notif.timestamp)),
                                                 fontSize = 10.sp, color = c.textTertiary
                                             )
+                                            // "Balance Sync" notifications carry the exact
+                                            // account/timestamp/delta of their underlying sync
+                                            // transaction — offer to log the unexplained delta as
+                                            // a real entry, dated right BEFORE that sync (where
+                                            // the mismatch actually occurred), instead of "today".
+                                            val syncAdjustment: Triple<String, Double, Long>? = remember(notif.id) {
+                                                val acc = notif.refAccountName
+                                                val syncTs = notif.refSyncTimestamp
+                                                val delta = notif.refDeltaAmount
+                                                if (notif.title == "Balance Sync" && acc != null && syncTs != null &&
+                                                    delta != null && kotlin.math.abs(delta) > 0.009
+                                                ) Triple(acc, delta, syncTs) else null
+                                            }
+                                            if (syncAdjustment != null) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    "Create missing \u20b9${"%.2f".format(kotlin.math.abs(syncAdjustment.second))} entry?",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = c.accent,
+                                                    modifier = Modifier.clickable {
+                                                        pendingSyncAdjustment = syncAdjustment
+                                                    }
+                                                )
+                                            }
                                         }
                                         IconButton(onClick = { viewModel.deleteNotification(notif.id) }, modifier = Modifier.padding(start = 4.dp).size(28.dp)) {
                                             Icon(Icons.Default.Close, contentDescription = "Delete", tint = c.textTertiary, modifier = Modifier.size(13.dp))
@@ -1553,6 +1665,30 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             }
         } // close outer Box
         }
+    }
+
+    // Confirm dialog for "Create missing entry" tapped on a Balance Sync notification.
+    pendingSyncAdjustment?.let { (accName, delta, ts) ->
+        val isIncome = delta > 0
+        AlertDialog(
+            onDismissRequest = { pendingSyncAdjustment = null },
+            title = { Text(if (isIncome) "Create missing income?" else "Create missing expense?") },
+            text = {
+                Text(
+                    "Create a \u20b9${"%.2f".format(kotlin.math.abs(delta))} ${if (isIncome) "income" else "expense"} " +
+                        "entry for $accName, dated just before this sync, to account for this unexplained difference?"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.createBalanceSyncAdjustmentTransaction(accName, delta, ts)
+                    pendingSyncAdjustment = null
+                }) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSyncAdjustment = null }) { Text("Cancel") }
+            }
+        )
     }
 
     // ── First-run consent dialog ─────────────────────────────────────────────
@@ -1713,9 +1849,12 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
     // Accounts actually shown in Records: hides an account whose balance is effectively
     // zero (within ±0.99 — floating-point residue / sub-rupee noise), regardless of the
-    // Account Center's hide setting or whether it had activity this period.
+    // Account Center's hide setting — UNLESS it had at least one transaction in the
+    // currently selected period, in which case it's still shown (e.g. a wallet spent down
+    // to ~₹0 this period shouldn't vanish from the period's own transaction list).
+    val periodAccountNames = remember(periodTransactions) { periodTransactions.map { it.getAccountName() }.toSet() }
     val visibleRecordsAccounts = accounts.filter { acc ->
-        kotlin.math.abs(walletsBalances[acc.name] ?: 0.0) > 0.99
+        kotlin.math.abs(walletsBalances[acc.name] ?: 0.0) > 0.99 || acc.name in periodAccountNames
     }
 
     // Running balance per transaction — walks the full transaction history in chronological order
@@ -1850,7 +1989,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                 Surface(
                     color = c.cardBg,
                     shape = RoundedCornerShape(24.dp),
-                    border = if (c.isBorderless && !c.isDark) BorderStroke(1.dp, c.flatDivider) else if (!c.isBorderless) BorderStroke(1.dp, c.border) else null,
+                    border = BorderStroke(1.dp, c.subtleBorder),
                     modifier = Modifier.weight(1f)
                 ) {
                     Row(
@@ -1879,9 +2018,10 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     // Search + Filter toggle — one button opens the combined panel
                     Box {
+                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         FilledTonalIconButton(
                             onClick = {
                                 if (isFilterPanelOpen) clearAllFilters()
@@ -1891,13 +2031,14 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 containerColor = if (isFilterPanelOpen || hasActiveFilters) c.accent.copy(alpha = 0.18f) else if (c.isBorderless) Color.Transparent else c.divider,
                                 contentColor   = if (isFilterPanelOpen || hasActiveFilters) c.accent else c.text
                             ),
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(36.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }
                         ) {
                             Icon(
                                 if (isFilterPanelOpen) Icons.Default.Close else Icons.Default.Search,
                                 contentDescription = "Toggle search/filter",
                                 modifier = Modifier.size(20.dp)
                             )
+                        }
                         }
                         // Dot badge when filters are active but panel is closed
                         if (hasActiveFilters && !isFilterPanelOpen) {
@@ -1913,15 +2054,17 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                     }
 
                     Box {
+                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         FilledTonalIconButton(
                             onClick = { showFilterMenu = !showFilterMenu },
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = if (isSearchExpanded || searchQuery.isNotBlank()) c.accent.copy(alpha = 0.18f) else if (c.isBorderless) Color.Transparent else c.divider,
                                 contentColor = if (isSearchExpanded || searchQuery.isNotBlank()) c.accent else c.text
                             ),
-                            modifier = Modifier.size(40.dp).testTag("three_bar_filter_button")
+                            modifier = Modifier.size(40.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }.testTag("three_bar_filter_button")
                         ) {
                             Icon(Icons.Default.FilterList, contentDescription = "Options and Filtering", modifier = Modifier.size(22.dp))
+                        }
                         }
 
                         DropdownMenu(
@@ -2115,7 +2258,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             )
                         }
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text(
+                        AmountText(
                             text = if (showTotal) {
                                 decFormat.format(if (selectedWallet == "All") totalWealth else (walletsBalances[selectedWallet] ?: 0.0))
                             } else {
@@ -2158,7 +2301,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column {
                                     Text("Inflow", fontSize = 11.sp, color = c.textSecondary)
-                                    Text(
+                                    AmountText(
                                         decFormat.format(totalIncome),
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 14.sp,
@@ -2186,7 +2329,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column {
                                     Text("Outflow", fontSize = 11.sp, color = c.textSecondary)
-                                    Text(
+                                    AmountText(
                                         decFormat.format(totalExpense),
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 14.sp,
@@ -2250,7 +2393,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             }
 
                             val cardBorderColor = if (isSelected) c.accent else c.border
-                            val cardBg = if (isSelected) c.accentDim else if (c.isBorderless) c.surfaceVariant else c.surface
+                            val cardBg = if (isSelected) c.accentDim else if (c.isBorderless) c.surfaceVariant else c.cardBg
                             val walletAccType = if (name == "All") "ALL" else accounts.find { it.name == name }?.type ?: ""
                             val walletTypeColor = when (walletAccType) {
                                 "CASH"        -> c.income
@@ -2290,7 +2433,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
+                                    AmountText(
                                         text = decFormat.format(balance),
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -2594,7 +2737,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         if (visibleTransactions.isEmpty()) {
             item {
                 Surface(
-                    color = c.surface,
+                    color = c.panelBg,
                     shape = RoundedCornerShape(20.dp),
                     border = BorderStroke(1.dp, c.border),
                     modifier = Modifier.fillMaxWidth()
@@ -2678,7 +2821,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 else -> -tx.amount
                             }
                         }
-                        Text(
+                        AmountText(
                             text = (if (dateNet >= 0) "+" else "") + decFormat.format(dateNet),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -2768,7 +2911,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                                 modifier = Modifier.weight(1f)
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
+                                            AmountText(
                                                 text = "⇄ " + decFormat.format(tx.amount),
                                                 fontWeight = FontWeight.ExtraBold,
                                                 fontSize = 15.sp,
@@ -2818,7 +2961,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                                 if (showRunningBalance) {
                                                     val runBal = runningBalances[tx.id]
                                                     if (runBal != null) {
-                                                        Text(text = decFormat.format(runBal), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+                                                        AmountText(text = decFormat.format(runBal), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
                                                         Spacer(modifier = Modifier.width(4.dp))
                                                     }
                                                 }
@@ -2878,7 +3021,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column(horizontalAlignment = Alignment.End) {
-                                        Text(
+                                        AmountText(
                                             text = when (tx.type) {
                                                 "INCOME" -> "+" + decFormat.format(tx.amount)
                                                 "DUPLICATE" -> "DUP"
@@ -2909,7 +3052,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                             if (showRunningBalance) {
                                                 val runBal = runningBalances[tx.id]
                                                 if (runBal != null && tx.type != "DUPLICATE") {
-                                                    Text(
+                                                    AmountText(
                                                         text = decFormat.format(runBal),
                                                         fontSize = 9.sp,
                                                         fontWeight = FontWeight.Bold,
@@ -3362,7 +3505,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     Surface(
                         color = c.cardBg,
                         shape = RoundedCornerShape(24.dp),
-                        border = if (c.isBorderless && !c.isDark) BorderStroke(1.dp, c.flatDivider) else if (!c.isBorderless) BorderStroke(1.dp, c.border) else null,
+                        border = BorderStroke(1.dp, c.subtleBorder),
                         modifier = Modifier.weight(1f)
                     ) {
                         Row(
@@ -3397,15 +3540,17 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         }
                     }
                     Box {
+                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         FilledTonalIconButton(
                             onClick = { showPeriodMenu = true },
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = if (c.isBorderless) Color.Transparent else c.divider,
                                 contentColor = c.text
                             ),
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(36.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }
                         ) {
                             Icon(Icons.Default.FilterList, contentDescription = "Select time period", modifier = Modifier.size(20.dp))
+                        }
                         }
                         DropdownMenu(
                             expanded = showPeriodMenu,
@@ -3461,6 +3606,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                             )
                         }
                         Box {
+                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                             FilledTonalIconButton(
                                 onClick = {
                                     showAnalyticsCatFilterMenu = true  // always open; free users get first 3
@@ -3469,9 +3615,10 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                     containerColor = if (analyticsCategoryFilter.isNotEmpty()) c.accent.copy(alpha = 0.18f) else if (c.isBorderless) Color.Transparent else c.divider,
                                     contentColor = if (analyticsCategoryFilter.isNotEmpty()) c.accent else c.text
                                 ),
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(36.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }
                             ) {
                                 Icon(Icons.Default.Category, contentDescription = "Filter categories", modifier = Modifier.size(18.dp))
+                            }
                             }
                             DropdownMenu(
                                 expanded = showAnalyticsCatFilterMenu,
@@ -3620,6 +3767,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         emptyMessage = "No expense data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
+                        budgetedCategoryNames = budgetedCatNamesForFilter,
                         onCategoryTap = { cat ->
                             categoryDetailItem = cat
                         }
@@ -3638,6 +3786,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         emptyMessage = "No income data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
+                        budgetedCategoryNames = budgetedCatNamesForFilter,
                         onCategoryTap = { cat ->
                             categoryDetailItem = cat
                         }
@@ -3839,13 +3988,13 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("Starting Balance", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(2.dp))
-                                        Text(decFormat.format(startingBalance), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText(decFormat.format(startingBalance), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Icon(Icons.Default.ArrowForward, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(16.dp).padding(horizontal = 6.dp))
                                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                                         Text("Ending Balance", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
                                         Spacer(Modifier.height(2.dp))
-                                        Text(decFormat.format(endingBalance), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = if (endingBalance >= 0) c.accent else Color(0xFFFF7043), textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText(decFormat.format(endingBalance), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = if (endingBalance >= 0) c.accent else Color(0xFFFF7043), textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 // Net change pill — rounded to the nearest paisa to avoid a
@@ -3869,7 +4018,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                             tint = balanceChangeColor,
                                             modifier = Modifier.size(12.dp)
                                         )
-                                        Text(
+                                        AmountText(
                                             "${if (balanceChange >= 0) "+" else ""}${decFormat.format(balanceChange)}",
                                             fontSize = 11.sp, fontWeight = FontWeight.Bold, color = balanceChangeColor
                                         )
@@ -3880,12 +4029,12 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("Expense", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(2.dp))
-                                        Text("-${decFormat.format(stats.expense)}", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.expense, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText("-${decFormat.format(stats.expense)}", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.expense, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                                         Text("Income", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
                                         Spacer(Modifier.height(2.dp))
-                                        Text(decFormat.format(stats.income), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.income, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText(decFormat.format(stats.income), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.income, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 // Split bar — this account's own expense-vs-income mix for the period.
@@ -3913,7 +4062,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                             Text("Transfer In", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium)
                                         }
                                         Spacer(Modifier.height(2.dp))
-                                        Text(decFormat.format(transferIn), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = transferColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText(decFormat.format(transferIn), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = transferColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -3921,7 +4070,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                             Icon(Icons.Default.ArrowUpward, contentDescription = null, tint = transferColor, modifier = Modifier.size(11.dp))
                                         }
                                         Spacer(Modifier.height(2.dp))
-                                        Text(decFormat.format(transferOut), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = transferColor, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        AmountText(decFormat.format(transferOut), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = transferColor, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -3966,7 +4115,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                                     else -> 0.0
                                                 }
                                             }
-                                            Text(
+                                            AmountText(
                                                 (if (dayNet >= 0) "+" else "") + decFormat.format(dayNet),
                                                 fontSize = 11.sp, fontWeight = FontWeight.Bold,
                                                 color = if (dayNet >= 0) c.income else c.expense
@@ -4060,7 +4209,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                                             }
                                                         }
                                                         Column(horizontalAlignment = Alignment.End) {
-                                                            Text("$amountSign${amtFormatter.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = amountColor)
+                                                            AmountText("$amountSign${amtFormatter.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = amountColor)
                                                             Text(dateFormatter.format(java.util.Date(tx.timestamp)).substringAfter(", "), fontSize = 10.sp, color = c.textSecondary)
                                                         }
                                                     }
@@ -4158,7 +4307,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(point.fullLabel, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = c.text)
-                        Text(
+                        AmountText(
                             "${txList.size} transaction${if (txList.size != 1) "s" else ""} · ${decFormat.format(txList.sumOf { it.amount })}",
                             fontSize = 12.sp, color = accent, fontWeight = FontWeight.SemiBold
                         )
@@ -4239,7 +4388,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                         // Time now sits under the amount, right-aligned — matching the
                                         // Overview category-detail popup's transaction rows.
                                         Column(horizontalAlignment = Alignment.End) {
-                                            Text(
+                                            AmountText(
                                                 if (tx.type == "INCOME") "+${decFormat.format(tx.amount)}" else "-${decFormat.format(tx.amount)}",
                                                 fontSize = 13.sp, fontWeight = FontWeight.Bold,
                                                 color = if (tx.type == "INCOME") c.income else c.expense
@@ -4356,8 +4505,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                         Text(String.format(Locale.getDefault(), "%.1f%%", cat.percentage * 100), fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, color = cat.category.color)
                                         Text("of total spending", fontSize = 12.sp, color = c.textSecondary, fontWeight = FontWeight.SemiBold)
                                         Spacer(Modifier.height(4.dp))
-                                        Text("₹${amtFormatter.format(cat.total)}", fontSize = 14.sp, color = cat.category.color, fontWeight = FontWeight.Bold)
-                                        Text("out of ₹${amtFormatter.format(displayOverviewTotal)}", fontSize = 12.sp, color = c.textSecondary, fontWeight = FontWeight.SemiBold)
+                                        AmountText("₹${amtFormatter.format(cat.total)}", fontSize = 14.sp, color = cat.category.color, fontWeight = FontWeight.Bold)
+                                        AmountText("out of ₹${amtFormatter.format(displayOverviewTotal)}", fontSize = 12.sp, color = c.textSecondary, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -4382,7 +4531,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                                 dateLabel.uppercase(), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold,
                                                 letterSpacing = 1.2.sp, color = c.textSecondary
                                             )
-                                            Text(
+                                            AmountText(
                                                 "₹${amtFormatter.format(dayTxs.sumOf { it.amount })}",
                                                 fontSize = 11.sp, fontWeight = FontWeight.Bold, color = catAmtColor
                                             )
@@ -4425,7 +4574,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                                             }
                                                         }
                                                         Column(horizontalAlignment = Alignment.End) {
-                                                            Text("₹${amtFormatter.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = catAmtColor)
+                                                            AmountText("₹${amtFormatter.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = catAmtColor)
                                                             Text(dateFormatter.format(java.util.Date(tx.timestamp)).substringAfter(", "), fontSize = 10.sp, color = c.textSecondary)
                                                         }
                                                     }
@@ -4542,6 +4691,9 @@ private fun AnalyticsOverviewSection(
     emptyMessage: String,
     decimalPlaces: Int = 2,
     indianFormat: Boolean = false,
+    // Lowercase names of categories with a budget for the viewed month — their rows get the
+    // same category-color border as their card in Budgets; all other rows keep the normal one.
+    budgetedCategoryNames: Set<String> = emptySet(),
     onCategoryTap: ((DisplayCategorySpend) -> Unit)? = null
 ) {
     val c = LocalAppColors.current
@@ -4556,7 +4708,7 @@ private fun AnalyticsOverviewSection(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 0.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (categoryTotals.isEmpty()) {
@@ -4617,6 +4769,15 @@ private fun AnalyticsOverviewSection(
                                         }
                                         awaitEachGesture {
                                             val down = awaitFirstDown(requireUnconsumed = false)
+                                            // Only claim the gesture when the touch actually starts
+                                            // inside the pie itself — otherwise a swipe that merely
+                                            // passes through the chart's label margins (the full
+                                            // Canvas box is taller/wider than just the pie) got
+                                            // consumed here, blocking vertical scroll / page swipes.
+                                            val dx0 = down.position.x - size.width / 2f
+                                            val dy0 = down.position.y - size.height / 2f
+                                            val pieRadiusPx0 = minOf(size.width, size.height) * 0.26f
+                                            if (sqrt(dx0 * dx0 + dy0 * dy0) > pieRadiusPx0) return@awaitEachGesture
                                             val startIdx = activeSectorIndex
                                             var totalDrag = 0f
                                             selectAt(down.position)
@@ -4690,36 +4851,61 @@ private fun AnalyticsOverviewSection(
                                         alpha = if (activeSectorIndex == -1 || isExploded) 1f else 0.55f
                                     )
                                 }
-
-                                // Bent leader-line labels — skipped for slivers under ~2% so tiny
-                                // categories don't produce overlapping text. Each label starts at
-                                // its own natural position all the way around the circle (top,
-                                // sides, bottom) rather than being collapsed into two flat columns;
-                                // the angle is only nudged — and the connector only bends — when it
-                                // would otherwise overlap its neighbour.
+                                // Bent leader-line labels — the pie slices themselves are ALWAYS
+                                // drawn in full above regardless of size; only the LABEL is
+                                // skipped, and only for a sliver under ~2% once there are already
+                                // 10+ categories competing for label space (with fewer than that
+                                // there's room to label every one, even tiny slivers). Each label
+                                // starts at its own natural position all the way around the
+                                // circle (top, sides, bottom) rather than being collapsed into two
+                                // flat columns; the angle is only nudged — and the connector only
+                                // bends — when it would otherwise overlap its neighbour. The left
+                                // and right halves are spread independently (each leaning into its
+                                // own ~170° of room) instead of one shared budget, so a crowded
+                                // side doesn't get squeezed just because the other side has few
+                                // labels.
                                 class LabelSlot(val idx: Int, val naturalAngle: Float, var angle: Float, val isRightHalf: Boolean)
-                                val eligible = categoryTotals.indices.filter { categoryTotals[it].percentage >= 0.02 }
+                                val eligible = categoryTotals.indices.filter { idx ->
+                                    categoryTotals.size < 10 || categoryTotals[idx].percentage >= 0.02
+                                }
                                 val effectiveRadius = minOf(labelRadiusX, labelRadiusY)
                                 val minAngGapDeg = Math.toDegrees((26.dp.toPx() / effectiveRadius).toDouble()).toFloat()
-                                val slots = eligible.map { idx ->
+                                // `eligible`/`sliceMidAngles` are already angle-sorted (slices are
+                                // laid out sequentially), so splitting preserves each half's order.
+                                val allSlots = eligible.map { idx ->
                                     val natural = sliceMidAngles[idx]
                                     LabelSlot(idx, natural, natural, cos(Math.toRadians(natural.toDouble())) >= 0.0)
                                 }
-                                // `eligible`/`sliceMidAngles` are already angle-sorted (slices are
-                                // laid out sequentially), so a single forward pass is enough.
-                                for (i in 1 until slots.size) {
-                                    if (slots[i].angle - slots[i - 1].angle < minAngGapDeg) {
-                                        slots[i].angle = slots[i - 1].angle + minAngGapDeg
+                                // A slice bigger than ~15% always gets a straight label at its own
+                                // natural angle — it's unlikely to be crowded, and a big slice's
+                                // label bending away from it just looks wrong. Only the smaller
+                                // slices below that get nudged to avoid collisions, each staying
+                                // within its own natural left/right half (never crossing over).
+                                val straightSlots = allSlots.filter { categoryTotals[it.idx].percentage > 0.15 }
+                                val bendableSlots = allSlots.filterNot { categoryTotals[it.idx].percentage > 0.15 }
+                                val rightSlots = bendableSlots.filter { it.isRightHalf }
+                                val leftSlots = bendableSlots.filterNot { it.isRightHalf }
+                                // Forward pass from each half's first (most "top"/"bottom") entry,
+                                // then compress only if the whole half still doesn't fit — keeps
+                                // labels close to their own natural angle, only nudging/bending
+                                // as much as actually needed to clear a neighbour.
+                                fun spreadHalf(half: List<LabelSlot>, capSpanDeg: Float) {
+                                    if (half.size < 2) return
+                                    for (i in 1 until half.size) {
+                                        if (half[i].angle - half[i - 1].angle < minAngGapDeg) {
+                                            half[i].angle = half[i - 1].angle + minAngGapDeg
+                                        }
+                                    }
+                                    val span = half.last().angle - half.first().angle
+                                    if (span > capSpanDeg) {
+                                        val scale = capSpanDeg / span
+                                        val base = half.first().angle
+                                        for (slot in half) slot.angle = base + (slot.angle - base) * scale
                                     }
                                 }
-                                if (slots.isNotEmpty()) {
-                                    val span = slots.last().angle - slots.first().angle
-                                    if (span > 340f) {
-                                        val scale = 340f / span
-                                        val base = slots.first().angle
-                                        for (slot in slots) slot.angle = base + (slot.angle - base) * scale
-                                    }
-                                }
+                                spreadHalf(rightSlots, 170f)
+                                spreadHalf(leftSlots, 170f)
+                                val slots = straightSlots + rightSlots + leftSlots
 
                                 slots.forEach { slot ->
                                     val item = categoryTotals[slot.idx]
@@ -4796,7 +4982,12 @@ private fun AnalyticsOverviewSection(
                                         (center.y + calloutDirY * (pieRadius * 0.55f)).coerceIn(boxH / 2f, size.height - boxH / 2f)
                                     )
                                     drawRoundRect(
-                                        color = c.cardBg,
+                                        // c.surface (never transparent) instead of c.cardBg —
+                                        // in flat mode the latter could be transparent, letting
+                                        // the pie slice color show straight through and making
+                                        // the category-colored name blend into the same-colored
+                                        // slice behind it.
+                                        color = c.surface,
                                         topLeft = Offset(calloutCenter.x - boxW / 2f, calloutCenter.y - boxH / 2f),
                                         size = Size(boxW, boxH),
                                         cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
@@ -4820,24 +5011,28 @@ private fun AnalyticsOverviewSection(
                             // once a portion is tapped/scrubbed to.
                             if (activeSectorIndex == -1) {
                                 Surface(
-                                    color = c.cardBg,
-                                    shape = RoundedCornerShape(14.dp),
+                                    // Always a solid surface — unlike c.cardBg this is never
+                                    // transparent in flat mode, so the readout stays legible
+                                    // sitting on top of the colorful pie instead of letting the
+                                    // slice color show straight through.
+                                    color = c.surface,
+                                    shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, c.border),
-                                    modifier = Modifier.align(Alignment.Center).widthIn(max = 130.dp)
+                                    modifier = Modifier.align(Alignment.Center).widthIn(max = 104.dp)
                                 ) {
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
-                                        Text(totalLabel.uppercase(), fontWeight = FontWeight.Bold, fontSize = 9.sp, letterSpacing = 0.8.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
+                                        Text(totalLabel.uppercase(), fontWeight = FontWeight.Bold, fontSize = 8.sp, letterSpacing = 0.5.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, lineHeight = 9.sp)
+                                        AmountText(
                                             decFormat.format(totalAmount),
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
+                                            fontSize = 11.sp,
                                             color = c.text,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(top = 2.dp)
+                                            lineHeight = 12.sp
                                         )
                                     }
                                 }
@@ -4863,11 +5058,19 @@ private fun AnalyticsOverviewSection(
 
             categoryTotals.forEachIndexed { idx, stats ->
                 val active = activeSectorIndex == idx
+                val isBudgeted = stats.category.name.lowercase() in budgetedCategoryNames
                 if (c.isBorderless && idx > 0) HorizontalDivider(color = c.flatDivider)
                 Surface(
-                    color = if (c.isBorderless) Color.Transparent else if (active) stats.category.color.copy(alpha = 0.08f) else c.surface,
+                    color = if (c.isBorderless) Color.Transparent else if (active) stats.category.color.copy(alpha = 0.08f) else c.cardBg,
                     shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
-                    border = if (c.isBorderless) null else BorderStroke(1.dp, if (active) stats.category.color else c.border),
+                    border = if (c.isBorderless) null else BorderStroke(
+                        1.dp,
+                        when {
+                            active -> stats.category.color
+                            isBudgeted -> stats.category.color.copy(alpha = 0.45f)
+                            else -> c.border
+                        }
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
@@ -4910,7 +5113,7 @@ private fun AnalyticsOverviewSection(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(decFormat.format(stats.total), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.textSecondary)
+                                AmountText(decFormat.format(stats.total), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.textSecondary)
                             }
                             Spacer(modifier = Modifier.height(13.dp))
                             LinearProgressIndicator(
@@ -4990,7 +5193,7 @@ private fun AnalyticsFlowSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text(decFormat.format(total), fontWeight = FontWeight.ExtraBold, fontSize = 24.sp, color = accent)
+                        AmountText(decFormat.format(total), fontWeight = FontWeight.ExtraBold, fontSize = 24.sp, color = accent)
                     }
                     Column(
                         horizontalAlignment = Alignment.End,
@@ -5000,7 +5203,7 @@ private fun AnalyticsFlowSection(
                             if (showAverageActiveDay) "Average active day" else "Average day",
                             fontSize = 11.sp, color = c.textSecondary
                         )
-                        Text(decFormat.format(displayAverage), fontWeight = FontWeight.Bold, color = c.text)
+                        AmountText(decFormat.format(displayAverage), fontWeight = FontWeight.Bold, color = c.text)
                     }
                 }
 
@@ -5126,7 +5329,7 @@ private fun AnalyticsFlowSection(
                                 ) {
                                     Text(point.fullLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                     Text("\u00b7", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-                                    Text(decFormat.format(activeValue), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    AmountText(decFormat.format(activeValue), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -5440,7 +5643,7 @@ private fun AnalyticsAccountSection(
 
             accountStats.forEach { stats ->
                 Surface(
-                    color = c.surface,
+                    color = c.panelBg,
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, stats.color.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth().then(
@@ -5502,7 +5705,7 @@ private fun AccountStatChip(
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(label, color = c.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-            Text(decFormat.format(amount), color = tone, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            AmountText(decFormat.format(amount), color = tone, fontWeight = FontWeight.Bold, fontSize = 12.sp)
         }
     }
 }
@@ -6064,9 +6267,9 @@ fun BudgetsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
-                        color = Color.Transparent,
+                        color = c.cardBg,
                         shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, c.border),
+                        border = BorderStroke(1.dp, c.subtleBorder),
                         modifier = Modifier.weight(1f)
                     ) {
                         Row(
@@ -6103,6 +6306,7 @@ fun BudgetsScreen(
 
                     val budgetCtx2 = LocalContext.current
                     Box {
+                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         FilledTonalIconButton(
                             onClick = {
                                 if (isPaid) viewModel.setBudgetShowBudgetedOnly(!showBudgetedOnly)
@@ -6112,13 +6316,14 @@ fun BudgetsScreen(
                                 containerColor = if (showBudgetedOnly && isPaid) c.accent.copy(alpha = 0.18f) else if (c.isBorderless) Color.Transparent else c.divider,
                                 contentColor = if (showBudgetedOnly && isPaid) c.accent else c.textSecondary
                             ),
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(36.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }
                         ) {
                             Icon(
                                 imageVector = if (showBudgetedOnly && isPaid) Icons.Default.FilterList else Icons.Default.GridView,
                                 contentDescription = if (showBudgetedOnly && isPaid) "Showing budgeted only" else "Showing all spending",
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
                         }
                     } // end Box
 
@@ -6165,40 +6370,49 @@ fun BudgetsScreen(
             }
         }
 
-        // Tab Selector for Expense vs Income Categories
+        // Tab Selector for Expense vs Income Categories — same pill-segment style as the
+        // Credit Cards Available/Outstanding toggle in Accounts Center.
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(if (c.isBorderless) Color.Transparent else c.text.copy(alpha = 0.05f), RoundedCornerShape(12.dp))
-                    .padding(4.dp)
+            Surface(
+                color = c.panelBg,
+                shape = RoundedCornerShape(percent = 50),
+                border = BorderStroke(1.dp, c.border),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                val isExp = activeCategoryTypeTab == "EXPENSE"
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (isExp) c.accent.copy(alpha = 0.15f) else Color.Transparent)
-                        .border(1.dp, if (isExp) c.accent else Color.Transparent, RoundedCornerShape(8.dp))
-                        .clickable { viewModel.setBudgetCategoryTab("EXPENSE") }
-                        .padding(vertical = 10.dp)
-                        .testTag("categories_tab_expense"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("Expense Categories", color = if (isExp) c.accent else c.textSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 8.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (!isExp) c.accent.copy(alpha = 0.15f) else Color.Transparent)
-                        .border(1.dp, if (!isExp) c.accent else Color.Transparent, RoundedCornerShape(8.dp))
-                        .clickable { viewModel.setBudgetCategoryTab("INCOME") }
-                        .padding(vertical = 10.dp)
-                        .testTag("categories_tab_income"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("Income Categories", color = if (!isExp) c.accent else c.textSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 8.dp))
+                Row {
+                    val isExp = activeCategoryTypeTab == "EXPENSE"
+                    Text(
+                        "Expense Categories",
+                        color = if (isExp) c.bg else c.textSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (isExp) c.accent else Color.Transparent)
+                            .clickable { viewModel.setBudgetCategoryTab("EXPENSE") }
+                            .padding(vertical = 10.dp)
+                            .testTag("categories_tab_expense")
+                    )
+                    Text(
+                        "Income Categories",
+                        color = if (!isExp) c.bg else c.textSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (!isExp) c.accent else Color.Transparent)
+                            .clickable { viewModel.setBudgetCategoryTab("INCOME") }
+                            .padding(vertical = 10.dp)
+                            .testTag("categories_tab_income")
+                    )
                 }
             }
         }
@@ -6231,7 +6445,7 @@ fun BudgetsScreen(
                             Brush.horizontalGradient(
                                 listOf(
                                     accentColor.copy(alpha = 0.18f),
-                                    c.surface
+                                    c.panelBg
                                 )
                             )
                         )
@@ -6252,7 +6466,7 @@ fun BudgetsScreen(
                                     color = c.textSecondary
                                 )
                                 Spacer(Modifier.height(2.dp))
-                                Text(
+                                AmountText(
                                     text = decFormat.format(globalBudgetSpend),
                                     fontWeight = FontWeight.ExtraBold,
                                     fontSize = 26.sp,
@@ -6270,7 +6484,7 @@ fun BudgetsScreen(
                                         color = accentColor
                                     )
                                 }
-                                Text(
+                                AmountText(
                                     text = "of ${decFormat.format(globalBudgetLimit)}",
                                     fontSize = 12.sp,
                                     color = c.textSecondary
@@ -6300,7 +6514,7 @@ fun BudgetsScreen(
                             }
                             if (overBudget) {
                                 Spacer(Modifier.height(6.dp))
-                                Text(
+                                AmountText(
                                     text = "Over by ${decFormat.format(globalBudgetSpend - globalBudgetLimit)}",
                                     fontSize = 11.sp,
                                     color = c.expense,
@@ -6338,7 +6552,7 @@ fun BudgetsScreen(
                             .clip(RoundedCornerShape(20.dp))
                             .background(
                                 Brush.horizontalGradient(
-                                    listOf(incColor.copy(alpha = 0.18f), c.surface)
+                                    listOf(incColor.copy(alpha = 0.18f), c.panelBg)
                                 )
                             )
                             .border(1.dp, incColor.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
@@ -6358,7 +6572,7 @@ fun BudgetsScreen(
                                         color = c.textSecondary
                                     )
                                     Spacer(Modifier.height(2.dp))
-                                    Text(
+                                    AmountText(
                                         text = decFormat.format(incomeReceivedTotal),
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 26.sp,
@@ -6373,7 +6587,7 @@ fun BudgetsScreen(
                                         fontSize = 22.sp,
                                         color = incColor
                                     )
-                                    Text(
+                                    AmountText(
                                         text = "of ${decFormat.format(incomeExpectedTotal)}",
                                         fontSize = 12.sp,
                                         color = c.textSecondary
@@ -6402,7 +6616,7 @@ fun BudgetsScreen(
                             }
                             if (overTarget) {
                                 Spacer(Modifier.height(6.dp))
-                                Text(
+                                AmountText(
                                     text = "Target reached! +${decFormat.format(incomeReceivedTotal - incomeExpectedTotal)} extra",
                                     fontSize = 11.sp,
                                     color = c.income,
@@ -6481,7 +6695,7 @@ fun BudgetsScreen(
                     val remaining = limit - catSpend
                     val isHighlighted = cat.name.equals(highlightCategoryKey, ignoreCase = true)
                     Surface(
-                        color = if (c.isBorderless) Color.Transparent else if (isDragging) Color(0xFF1E3048) else c.surface,
+                        color = if (c.isBorderless) Color.Transparent else if (isDragging) c.surfaceVariant else c.cardBg,
                         shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
                         border = if (isHighlighted) BorderStroke(2.dp, c.accent.copy(alpha = 0.35f + budgetHighlightAlpha.value * 0.65f))
                                  else if (c.isBorderless) null else BorderStroke(1.dp, if (isDragging) cat.color else cat.color.copy(alpha = 0.45f)),
@@ -7184,7 +7398,7 @@ fun BudgetsScreen(
                                         }
                                     }
                                 } else {
-                                    Text("₹${amtFmt.format(catSpendDetail)} spent", fontSize = 14.sp, color = cat.color, fontWeight = FontWeight.SemiBold)
+                                    AmountText("₹${amtFmt.format(catSpendDetail)} spent", fontSize = 14.sp, color = cat.color, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -7239,11 +7453,11 @@ fun BudgetsScreen(
                                     // 3-column: avg spent / daily target / left per day — equal, centered
                                     Row(modifier = Modifier.fillMaxWidth()) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                            Text("₹${amtFmt.format(avgDailySpend)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = avgDayColor, textAlign = TextAlign.Center)
+                                            AmountText("₹${amtFmt.format(avgDailySpend)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = avgDayColor, textAlign = TextAlign.Center)
                                             Text("avg/day so far", fontSize = 10.sp, color = c.textSecondary, textAlign = TextAlign.Center)
                                         }
                                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                                            Text("₹${amtFmt.format(expectedDailyBudget)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFF3B82F6), textAlign = TextAlign.Center)
+                                            AmountText("₹${amtFmt.format(expectedDailyBudget)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFF3B82F6), textAlign = TextAlign.Center)
                                             Text("daily target", fontSize = 10.sp, color = c.textSecondary, textAlign = TextAlign.Center)
                                         }
                                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
@@ -7265,7 +7479,7 @@ fun BudgetsScreen(
                                                 }
                                             }
                                             val leftPerDayValue = if (isIncomeCategoryDetail && dailyAllowanceLeft < 0) -dailyAllowanceLeft else dailyAllowanceLeft.coerceAtLeast(0.0)
-                                            Text("₹${amtFmt.format(leftPerDayValue)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = leftPerDayColor, textAlign = TextAlign.Center)
+                                            AmountText("₹${amtFmt.format(leftPerDayValue)}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = leftPerDayColor, textAlign = TextAlign.Center)
                                             Text(
                                                 text = if (isIncomeCategoryDetail) {
                                                     if (dailyAllowanceLeft <= 0) "extra/day" else "needed/day"
@@ -7300,7 +7514,7 @@ fun BudgetsScreen(
                                             dateLabel.uppercase(), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold,
                                             letterSpacing = 1.2.sp, color = c.textSecondary
                                         )
-                                        Text(
+                                        AmountText(
                                             "₹${amtFmt.format(dayTxs.sumOf { it.amount })}",
                                             fontSize = 11.sp, fontWeight = FontWeight.Bold, color = budgetAmtColor
                                         )
@@ -7351,7 +7565,7 @@ fun BudgetsScreen(
                                             }
                                         }
                                         Column(horizontalAlignment = Alignment.End) {
-                                            Text("₹${amtFmt.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = budgetAmtColor)
+                                            AmountText("₹${amtFmt.format(tx.amount)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = budgetAmtColor)
                                             Text(sdf.format(Date(tx.timestamp)).substringAfter(", "), fontSize = 10.sp, color = c.textSecondary)
                                         }
                                     }
@@ -7663,8 +7877,11 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     var showAccountCenterSettings by remember { mutableStateOf(false) }
     var showAllAccountsInfo by remember { mutableStateOf(false) }
     // true = "Available" credit view, false = "Outstanding" — shared by the top summary box
-    // and every Credit Card row so they always agree with the segmented toggle.
-    var ccViewMode by remember { mutableStateOf(true) }
+    // and every Credit Card row so they always agree with the segmented toggle. Persisted so
+    // it survives navigating away/back and app restarts.
+    val ccViewMode by viewModel.ccAvailableViewMode.collectAsStateWithLifecycle()
+    // Account id whose "linked cards" info popup is open (shared credit limit badge tap).
+    var showSharedLimitInfoFor by remember { mutableStateOf<String?>(null) }
 
     val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
         amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
@@ -7677,15 +7894,41 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     val walletAccounts = activeAccounts.filter { it.type == "WALLET" }
     val cashAccounts = activeAccounts.filter { it.type == "CASH" }
 
-    // `acc.availableLimit` is tracked from every CC Payment/Summary SMS regardless of the
-    // per-account "Limit-Based Balance" toggle, so it must be used directly whenever present —
-    // gating it behind that toggle made most cards fall back to the plain (often negative,
-    // coerced-to-0) transaction balance and show ₹0 under "Available".
-    fun ccAvailableAmt(acc: Account) = if (acc.availableLimit > 0) acc.availableLimit else (walletsBalances[acc.name] ?: 0.0).coerceAtLeast(0.0)
-    fun ccOutstandingAmt(acc: Account) = if (acc.creditLimit > 0 && acc.availableLimit > 0) (acc.creditLimit - acc.availableLimit).coerceAtLeast(0.0) else (-(walletsBalances[acc.name] ?: 0.0)).coerceAtLeast(0.0)
+    // Single source of truth: the SAME `walletsBalances` figure Edit Account shows as
+    // "Current Balance" (a negative balance = amount owed). Previously this tried to trust the
+    // separately-tracked `acc.availableLimit`/`acc.creditLimit` fields directly, which drifted
+    // out of sync with reality — stuck at their 0.0 default for never-synced/restored cards, or
+    // double-counted across linked cards that each mirror the bank's own shared-pool figure —
+    // producing an Available of 0 and an Outstanding equal to the full Credit Limit. Deriving
+    // "used" from the real computed balance instead is immune to both problems. "Used" is how
+    // much of a single card's own limit its tracked activity has consumed — the building block
+    // for both the plain and shared-limit (pooled across linked cards) available totals below.
+    // NOT clamped to 0 — a card paid MORE than it owed has a genuinely negative "used" (a credit
+    // balance), which must flow through so Available correctly shows MORE than the plain limit
+    // and Outstanding can be shown as "+₹X" instead of silently clamping it away to ₹0.00.
+    fun ccUsedAmt(acc: Account) = -(walletsBalances[acc.name] ?: acc.balance)
+
+    // Cards sharing a `sharedLimitGroupId` pool ONE combined credit limit — their individually
+    // tracked "used" amounts are summed against the shared (not per-card) limit.
+    fun ccGroupMembers(acc: Account): List<Account> =
+        acc.sharedLimitGroupId?.let { gid -> creditCardAccounts.filter { it.sharedLimitGroupId == gid } } ?: listOf(acc)
+
+    fun ccAvailableAmt(acc: Account): Double {
+        val members = ccGroupMembers(acc)
+        val groupLimit = members.maxOf { it.creditLimit }
+        if (groupLimit <= 0) return (walletsBalances[acc.name] ?: acc.balance).coerceAtLeast(0.0)
+        return (groupLimit - members.sumOf { ccUsedAmt(it) }).coerceAtLeast(0.0)
+    }
+    // Outstanding is NOT pooled, even for linked cards — each card's "used" amount reflects
+    // only its own transactions, while the shared limit only affects how much is Available.
+    // Can be negative (a credit balance) — the UI shows that case as "+₹X" in green.
+    fun ccOutstandingAmt(acc: Account): Double = ccUsedAmt(acc)
 
     val totalAvailableBalance = (bankAccounts + walletAccounts + cashAccounts).sumOf { walletsBalances[it.name] ?: 0.0 }
-    val totalAvailableCredit = creditCardAccounts.sumOf { ccAvailableAmt(it) }
+    // Available is pooled per shared-limit group (counted once); Outstanding is a plain sum of
+    // each card's own usage since it's never pooled.
+    val distinctCcGroups = creditCardAccounts.groupBy { it.sharedLimitGroupId ?: it.id }.values
+    val totalAvailableCredit = distinctCcGroups.sumOf { group -> ccAvailableAmt(group.first()) }
     val totalOutstandingCredit = creditCardAccounts.sumOf { ccOutstandingAmt(it) }
 
     LazyColumn(
@@ -7703,19 +7946,34 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Accounts Center",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    color = c.text
-                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "ALL ACCOUNTS",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.2.sp,
+                        color = c.accent
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = "How is this calculated?",
+                        tint = c.textSecondary.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clickable { showAllAccountsInfo = true }
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showAccountCenterSettings = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Account Settings", tint = c.text)
+                    }
                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         OutlinedButton(
                             onClick = { showAddAccountDialog = true },
                             shape = RoundedCornerShape(percent = 50),
-                            border = if (c.isBorderless) null else BorderStroke(0.5.dp, c.accent.copy(alpha = 0.55f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
+                            border = BorderStroke(1.dp, c.border),
+                            colors = ButtonDefaults.outlinedButtonColors(containerColor = c.cardBg, contentColor = c.text),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier.height(32.dp)
                         ) {
@@ -7723,9 +7981,6 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Add account", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                    }
-                    IconButton(onClick = { showAccountCenterSettings = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Account Settings", tint = c.text)
                     }
                 }
             }
@@ -7743,96 +7998,110 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     onDismiss = { showAccountCenterSettings = false }
                 )
             }
+            if (showAllAccountsInfo) {
+                AlertDialog(
+                    onDismissRequest = { showAllAccountsInfo = false },
+                    title = { Text("All Accounts Balance", fontWeight = FontWeight.Bold, color = c.text) },
+                    text = {
+                        Text(
+                            "Shows the combined balance across all your visible accounts.\n\n" +
+                            "Each account's balance is computed from its full transaction history, anchored by any manual balance snapshots you've set.\n\n" +
+                            "Credit Card accounts contribute their outstanding debt (Credit Limit − Available Limit) instead of a plain transaction balance — so your total net worth correctly decreases by the amount you owe.",
+                            color = c.text, fontSize = 13.sp
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showAllAccountsInfo = false }) {
+                            Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    containerColor = c.surface
+                )
+            }
         }
 
-        // Net Wealth Overview Card
+        // Net Wealth Overview Card — now just the two big headline boxes, since the
+        // "ALL ACCOUNTS" label moved up into the page header above.
         item {
-            Surface(
-                color = c.cardBg,
-                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
-                border = if (c.isBorderless) null else BorderStroke(1.2.dp, c.accent.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(20.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "ALL ACCOUNTS",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp,
-                            color = c.textSecondary
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Icon(
-                            imageVector = Icons.Default.Info,
-                            contentDescription = "How is this calculated?",
-                            tint = c.textSecondary.copy(alpha = 0.6f),
-                            modifier = Modifier
-                                .size(13.dp)
-                                .clickable { showAllAccountsInfo = true }
-                        )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        color = c.panelBg,
+                        shape = RoundedCornerShape(18.dp),
+                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
+                            Text("Available Balance", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = c.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(6.dp))
+                            val balanceFormatted = if (showTotal) decFormat.format(totalAvailableBalance) else "₹ ••••"
+                            AmountText(
+                                text = balanceFormatted,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = headlineAmountFontSize(balanceFormatted),
+                                color = if (totalAvailableBalance >= 0) c.income else c.expense,
+                                maxLines = 2
+                            )
+                        }
                     }
-                    if (showAllAccountsInfo) {
-                        AlertDialog(
-                            onDismissRequest = { showAllAccountsInfo = false },
-                            title = { Text("All Accounts Balance", fontWeight = FontWeight.Bold, color = c.text) },
-                            text = {
-                                Text(
-                                    "Shows the combined balance across all your visible accounts.\n\n" +
-                                    "Each account's balance is computed from its full transaction history, anchored by any manual balance snapshots you've set.\n\n" +
-                                    "For Credit Card accounts with 'Limit-Based Balance' toggled ON, the outstanding debt (Available Limit − Credit Limit, which is negative) is included — so your total net worth correctly decreases by the amount you owe.",
-                                    color = c.text, fontSize = 13.sp
-                                )
-                            },
-                            confirmButton = {
-                                TextButton(onClick = { showAllAccountsInfo = false }) {
-                                    Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
+                    Surface(
+                        color = c.panelBg,
+                        shape = RoundedCornerShape(18.dp),
+                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
+                            Text(
+                                if (ccViewMode) "Available Credit" else "Outstanding",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (ccViewMode) c.accent else c.expense,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            val isTotalCreditBalance = !ccViewMode && totalOutstandingCredit < -0.009
+                            val creditFormatted = if (showTotal) {
+                                val amt = if (ccViewMode) totalAvailableCredit else totalOutstandingCredit
+                                val formatted = decFormat.format(kotlin.math.abs(amt))
+                                // Outstanding is shown in red — prefix a minus sign to match this
+                                // app's usual "red = negative" convention instead of a plain positive number.
+                                // A net credit balance (cards overpaid more than they owe) instead
+                                // shows as "+₹X" in green.
+                                when {
+                                    isTotalCreditBalance -> "+$formatted"
+                                    !ccViewMode && amt > 0.009 -> "-$formatted"
+                                    else -> formatted
                                 }
-                            },
-                            containerColor = c.surface
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Surface(
-                            color = c.surface,
-                            shape = RoundedCornerShape(16.dp),
-                            border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                                Text("Available Balance", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = if (showTotal) decFormat.format(totalAvailableBalance) else "₹ ••••",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 17.sp,
-                                    color = if (totalAvailableBalance >= 0) c.income else c.expense,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Surface(
-                            color = c.surface,
-                            shape = RoundedCornerShape(16.dp),
-                            border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                                Text(if (ccViewMode) "Available Credit" else "Outstanding", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = if (showTotal) decFormat.format(if (ccViewMode) totalAvailableCredit else totalOutstandingCredit) else "₹ ••••",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 17.sp,
-                                    color = if (ccViewMode) c.income else c.expense,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            } else "₹ ••••"
+                            Text(
+                                text = creditFormatted,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = headlineAmountFontSize(creditFormatted),
+                                color = if (ccViewMode || isTotalCreditBalance) c.income else c.expense,
+                                maxLines = 2
+                            )
                         }
                     }
+                }
+                // Combined view: spending power when Available is selected (Balance + Credit),
+                // or net worth after debt when Outstanding is selected (Balance − Outstanding).
+                val combinedTotal = totalAvailableBalance + if (ccViewMode) totalAvailableCredit else -totalOutstandingCredit
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Combined:", fontSize = 11.sp, color = c.textSecondary, maxLines = 1)
+                    Spacer(Modifier.width(4.dp))
+                    AmountText(
+                        text = if (showTotal) decFormat.format(combinedTotal) else "₹ ••••",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (combinedTotal >= 0) c.income else c.expense,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -7866,7 +8135,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
         if (activeAccounts.isEmpty()) {
             item {
                 Surface(
-                    color = c.surface,
+                    color = c.panelBg,
                     shape = RoundedCornerShape(20.dp),
                     border = BorderStroke(1.dp, c.border),
                     modifier = Modifier.fillMaxWidth()
@@ -7933,9 +8202,9 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                 }
                                 if (groupLabel == "Credit Cards") {
                                     Surface(
-                                        color = c.surface,
+                                        color = c.panelBg,
                                         shape = RoundedCornerShape(percent = 50),
-                                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border)
+                                        border = BorderStroke(1.dp, c.border)
                                     ) {
                                         Row {
                                             Text(
@@ -7945,7 +8214,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                                 color = if (ccViewMode) c.bg else c.textSecondary,
                                                 modifier = Modifier
                                                     .background(if (ccViewMode) c.accent else Color.Transparent, RoundedCornerShape(percent = 50))
-                                                    .clickable { ccViewMode = true }
+                                                    .clickable { viewModel.setCcAvailableViewMode(true) }
                                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                                             )
                                             Text(
@@ -7955,7 +8224,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                                 color = if (!ccViewMode) c.bg else c.textSecondary,
                                                 modifier = Modifier
                                                     .background(if (!ccViewMode) c.accent else Color.Transparent, RoundedCornerShape(percent = 50))
-                                                    .clickable { ccViewMode = false }
+                                                    .clickable { viewModel.setCcAvailableViewMode(false) }
                                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                                             )
                                         }
@@ -8000,12 +8269,44 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                             Spacer(modifier = Modifier.width(14.dp))
 
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    acc.name,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 15.sp,
-                                                    color = c.text
-                                                )
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        acc.name,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 15.sp,
+                                                        color = c.text,
+                                                        maxLines = 2,
+                                                        // `fill = false` so a long name wraps to a
+                                                        // second line within its own space instead
+                                                        // of pushing the "S" badge out of the row.
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (acc.type == "CREDIT_CARD" && acc.sharedLimitGroupId != null) {
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Surface(
+                                                            shape = CircleShape,
+                                                            color = c.accent.copy(alpha = 0.15f),
+                                                            modifier = Modifier
+                                                                .size(16.dp)
+                                                                .clickable { showSharedLimitInfoFor = acc.id }
+                                                        ) {
+                                                            Box(contentAlignment = Alignment.Center) {
+                                                                Text(
+                                                                    "S",
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = c.accent,
+                                                                    style = LocalTextStyle.current.copy(
+                                                                        fontSize = 9.sp,
+                                                                        lineHeight = 9.sp,
+                                                                        textAlign = TextAlign.Center,
+                                                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                                                        lineHeightStyle = LineHeightStyle(alignment = LineHeightStyle.Alignment.Center, trim = LineHeightStyle.Trim.Both)
+                                                                    )
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 if (smsTrackingBlocked) {
                                                     Text(
                                                         text = "SMS auto-tracking blocked",
@@ -8015,23 +8316,35 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                                     )
                                                 }
                                             }
+                                            Spacer(modifier = Modifier.width(8.dp))
 
                                             if (acc.type == "CREDIT_CARD") {
                                                 // Follows the same Available ↔ Outstanding toggle
                                                 // as the top summary box and the section header.
                                                 val displayAmt = if (ccViewMode) ccAvailableAmt(acc) else ccOutstandingAmt(acc)
-                                                Text(
-                                                    decFormat.format(displayAmt),
+                                                // Outstanding can go negative when the card was paid
+                                                // MORE than it owed (a credit balance) — show that as
+                                                // "+₹X" in green instead of clamping it away to ₹0.00.
+                                                val isCreditBalance = !ccViewMode && displayAmt < -0.009
+                                                val displayFormatted = decFormat.format(kotlin.math.abs(displayAmt))
+                                                AmountText(
+                                                    // Outstanding debt is shown in red — prefix a minus
+                                                    // sign to match "red = negative" elsewhere.
+                                                    when {
+                                                        isCreditBalance -> "+$displayFormatted"
+                                                        !ccViewMode && displayAmt > 0.009 -> "-$displayFormatted"
+                                                        else -> displayFormatted
+                                                    },
                                                     fontWeight = FontWeight.ExtraBold,
                                                     fontSize = 16.sp,
-                                                    color = if (ccViewMode) c.income else c.expense
+                                                    color = if (ccViewMode || isCreditBalance) c.income else c.expense
                                                 )
                                             } else {
                                                 // Snap near-zero floating-point residue (e.g. -0.004
                                                 // from repeated delta adjustments) to exactly 0 —
                                                 // otherwise it displays as "-₹0.00" in red.
                                                 val balSnapped = if (kotlin.math.abs(bal) < 0.01) 0.0 else bal
-                                                Text(
+                                                AmountText(
                                                     decFormat.format(balSnapped),
                                                     fontWeight = FontWeight.ExtraBold,
                                                     fontSize = 16.sp,
@@ -8049,6 +8362,35 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     }
                 }
             }
+        }
+    }
+
+    // Shared Credit Limit info popup — tapped via the small "S" badge next to a linked card's name.
+    showSharedLimitInfoFor?.let { infoAccId ->
+        val infoAcc = activeAccounts.find { it.id == infoAccId }
+        if (infoAcc != null) {
+            val linkedNames = creditCardAccounts
+                .filter { it.sharedLimitGroupId == infoAcc.sharedLimitGroupId && it.id != infoAcc.id }
+                .joinToString { it.name }
+            AlertDialog(
+                onDismissRequest = { showSharedLimitInfoFor = null },
+                title = { Text("Shared Credit Limit", fontWeight = FontWeight.Bold, color = c.text) },
+                text = {
+                    Text(
+                        "\"${infoAcc.name}\" shares one combined credit limit with: $linkedNames.\n\n" +
+                        "Available credit is pooled across these cards, while each card's own Outstanding is based only on its own transactions.",
+                        color = c.text, fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { showSharedLimitInfoFor = null }) {
+                        Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
+                    }
+                },
+                containerColor = c.surface
+            )
+        } else {
+            LaunchedEffect(infoAccId) { showSharedLimitInfoFor = null }
         }
     }
 
@@ -8314,7 +8656,15 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
         var editBalanceInput by remember(acc) { mutableStateOf(String.format("%.2f", computedBal)) }
         var editType by remember(acc) { mutableStateOf(acc.type) }
         var editCreditLimit by remember(acc) { mutableStateOf(if (acc.creditLimit > 0) acc.creditLimit.toString() else "") }
-        var editShowCreditLimitBalance by remember(acc) { mutableStateOf(acc.showCreditLimitBalance) }
+        // Single source of truth: Credit Limit + computed balance (same formula as the account
+        // card list) — not the separately-tracked `acc.availableLimit` field, which could drift
+        // out of sync (e.g. it isn't touched when a transaction is marked Duplicate). Editable so
+        // the user can still correct it directly for a one-off manual override.
+        val initialAvailableLimitText = remember(acc) {
+            if (acc.creditLimit > 0) String.format(Locale.getDefault(), "%.2f", (acc.creditLimit + computedBal).coerceAtLeast(0.0))
+            else ""
+        }
+        var editAvailableLimit by remember(acc) { mutableStateOf(initialAvailableLimitText) }
         var editIconName by remember(acc) { mutableStateOf(acc.iconName) }
         // Effective date/time for the balance adjustment below — defaults to now, but the
         // user can backdate it (e.g. to correctly anchor a past period's starting balance).
@@ -8433,30 +8783,93 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                             colors = OutlinedTextFieldDefaults.colors(focusedTextColor = c.text, focusedBorderColor = c.accent),
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.surface)
-                                .border(1.dp, c.divider, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Limit-Based Balance", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.text)
-                                Text("Show Avail. Limit − Credit Limit as main balance", fontSize = 10.sp, color = c.textSecondary)
+                        OutlinedTextField(
+                            value = editAvailableLimit,
+                            onValueChange = { editAvailableLimit = it },
+                            label = { Text("Available Limit (₹)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            placeholder = { Text("Auto: Credit Limit − used balance", color = c.text.copy(0.4f), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = OutlinedTextFieldDefaults.colors(focusedTextColor = c.text, focusedBorderColor = c.accent),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        // ── Shared Credit Limit — link cards (e.g. a primary + add-on) that
+                        // draw from one combined limit, so spending on either reduces the same
+                        // pooled "Available" shown on both.
+                        Column {
+                            Text("SHARED CREDIT LIMIT", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            if (acc.sharedLimitGroupId != null) {
+                                val linkedNames = creditCardAccounts
+                                    .filter { it.sharedLimitGroupId == acc.sharedLimitGroupId && it.id != acc.id }
+                                    .joinToString { it.name }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(c.surface)
+                                        .border(1.dp, c.divider, RoundedCornerShape(10.dp))
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Linked with $linkedNames", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("Shares one combined credit limit", fontSize = 10.sp, color = c.textSecondary)
+                                    }
+                                    TextButton(onClick = { viewModel.updateAccount(acc.copy(sharedLimitGroupId = null), previousAccount = acc) }) {
+                                        Text("Unlink", color = c.expense, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            } else {
+                                val linkCandidates = creditCardAccounts.filter { it.id != acc.id }
+                                if (linkCandidates.isEmpty()) {
+                                    Text("Add another credit card to link a shared limit", fontSize = 11.sp, color = c.textTertiary)
+                                } else {
+                                    Text("Tap another card to pool one combined limit together", fontSize = 11.sp, color = c.textTertiary)
+                                    Spacer(Modifier.height(6.dp))
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(linkCandidates) { other ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .background(c.surface, RoundedCornerShape(8.dp))
+                                                    .border(1.dp, c.accent.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        val groupId = other.sharedLimitGroupId ?: java.util.UUID.randomUUID().toString()
+                                                        val myLimit = editCreditLimit.toDoubleOrNull() ?: acc.creditLimit
+                                                        val sharedLimit = if (myLimit > 0) myLimit else other.creditLimit
+                                                        // Shift each card's OWN Available Limit by
+                                                        // however much the shared limit differs from
+                                                        // what it had before, so its real
+                                                        // outstanding debt stays accurate.
+                                                        val myDelta = sharedLimit - acc.creditLimit
+                                                        val otherDelta = sharedLimit - other.creditLimit
+                                                        viewModel.updateAccount(
+                                                            acc.copy(
+                                                                sharedLimitGroupId = groupId,
+                                                                creditLimit = if (sharedLimit > 0) sharedLimit else acc.creditLimit,
+                                                                availableLimit = if (sharedLimit > 0) (acc.availableLimit + myDelta).coerceAtLeast(0.0) else acc.availableLimit
+                                                            ),
+                                                            previousAccount = acc
+                                                        )
+                                                        viewModel.updateAccount(
+                                                            other.copy(
+                                                                sharedLimitGroupId = groupId,
+                                                                creditLimit = if (sharedLimit > 0) sharedLimit else other.creditLimit,
+                                                                availableLimit = if (sharedLimit > 0) (other.availableLimit + otherDelta).coerceAtLeast(0.0) else other.availableLimit
+                                                            ),
+                                                            previousAccount = other
+                                                        )
+                                                        selectedAccountForEdit = null
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                            ) {
+                                                Text(other.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.text)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            Switch(
-                                checked = editShowCreditLimitBalance,
-                                onCheckedChange = { editShowCreditLimitBalance = it },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = c.accent,
-                                    checkedTrackColor = c.accent.copy(alpha = 0.45f),
-                                    uncheckedThumbColor = c.text,
-                                    uncheckedTrackColor = c.textTertiary
-                                )
-                            )
                         }
                     }
                     Column {
@@ -8519,21 +8932,50 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                 if (Math.abs(targetBal - computedBal) >= 0.01) {
                                     viewModel.adjustAccountBalance(oldName, computedBal, targetBal, editBalanceTimestamp)
                                 }
+                                val newCreditLimit = editCreditLimit.toDoubleOrNull() ?: acc.creditLimit
+                                // Only trust the typed Available Limit text if the user actually
+                                // changed it from its prefilled value; otherwise shift it by the
+                                // same delta as the Credit Limit change so the real outstanding
+                                // debt doesn't silently go stale when only the limit is edited
+                                // (this previously left linked cards with a mismatched Available
+                                // after their Credit Limit was bumped to match the group).
+                                val newAvailableLimit = if (editAvailableLimit.trim() != initialAvailableLimitText.trim()) {
+                                    editAvailableLimit.toDoubleOrNull()
+                                        ?: (if (newCreditLimit > 0) (newCreditLimit + targetBal).coerceIn(0.0, newCreditLimit) else acc.availableLimit)
+                                } else {
+                                    (acc.availableLimit + (newCreditLimit - acc.creditLimit)).coerceAtLeast(0.0)
+                                }
                                 val updatedAcc = acc.copy(
                                     name = editName,
                                     type = editType,
                                     lastFour = editName.filter { it.isDigit() }.takeLast(4).ifBlank { null },
-                                    creditLimit = editCreditLimit.toDoubleOrNull() ?: acc.creditLimit,
-                                    showCreditLimitBalance = editShowCreditLimitBalance,
+                                    creditLimit = newCreditLimit,
+                                    availableLimit = newAvailableLimit,
                                     iconName = editIconName
                                 )
                                 val metadataChanged = updatedAcc.name != acc.name ||
                                     updatedAcc.type != acc.type ||
                                     updatedAcc.lastFour != acc.lastFour ||
                                     updatedAcc.creditLimit != acc.creditLimit ||
-                                    updatedAcc.showCreditLimitBalance != acc.showCreditLimitBalance ||
+                                    updatedAcc.availableLimit != acc.availableLimit ||
                                     updatedAcc.iconName != acc.iconName
                                 if (metadataChanged) viewModel.updateAccount(updatedAcc, previousAccount = acc)
+                                // Cards sharing a limit always stay on the SAME Credit Limit —
+                                // propagate a change here to every other linked card too, shifting
+                                // EACH member's own Available Limit by the same delta so their
+                                // real outstanding debt doesn't go stale (only the shared limit
+                                // itself changed, not how much any individual card has used).
+                                val limitDelta = newCreditLimit - acc.creditLimit
+                                if (acc.sharedLimitGroupId != null && limitDelta != 0.0) {
+                                    creditCardAccounts
+                                        .filter { it.sharedLimitGroupId == acc.sharedLimitGroupId && it.id != acc.id }
+                                        .forEach { member ->
+                                            viewModel.updateAccount(
+                                                member.copy(creditLimit = newCreditLimit, availableLimit = (member.availableLimit + limitDelta).coerceAtLeast(0.0)),
+                                                previousAccount = member
+                                            )
+                                        }
+                                }
                                 if (oldName != editName) viewModel.renameAccountTransactions(oldName, editName)
                                 selectedAccountForEdit = null
                             },
@@ -10451,7 +10893,7 @@ fun TransactionOptionsPopup(
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        Text("$amountSign\u20b9${popupAmtFmt.format(tx.amount)}", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = amountColor, maxLines = 1)
+                        AmountText("$amountSign\u20b9${popupAmtFmt.format(tx.amount)}", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = amountColor, maxLines = 1)
                         Spacer(Modifier.height(2.dp))
                         Text(SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(tx.timestamp)), fontSize = 10.sp, color = c.textSecondary, maxLines = 1)
                     }
@@ -13077,12 +13519,14 @@ fun AccountCenterSettingsDialog(
                     }
                     Spacer(Modifier.width(10.dp))
                     Text(acc.name, color = if (visible) c.text else c.textTertiary, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    // Same CC limit-based balance + near-zero snapping as the account card
-                    // list — otherwise a paid-off card still showed a stray "-₹0.00" here.
-                    val useLimitBalanceSettings = acc.type == "CREDIT_CARD" && acc.showCreditLimitBalance && acc.creditLimit > 0
-                    val settingsBalRaw = if (useLimitBalanceSettings) acc.availableLimit - acc.creditLimit else (walletsBalances[acc.name] ?: acc.balance)
+                    // Same single-source-of-truth balance as the account card list (not the
+                    // separately-tracked `acc.availableLimit` field, which goes stale whenever a
+                    // transaction is marked DUPLICATE instead of deleted — that reversal is
+                    // intentionally skipped for availableLimit, but computeWalletBalances already
+                    // excludes DUPLICATE transactions correctly either way).
+                    val settingsBalRaw = walletsBalances[acc.name] ?: acc.balance
                     val settingsBal = if (kotlin.math.abs(settingsBalRaw) < 0.01) 0.0 else settingsBalRaw
-                    Text(
+                    AmountText(
                         amountDecFormat.format(settingsBal),
                         color = if (visible) c.textSecondary else c.textTertiary,
                         fontSize = 12.sp,

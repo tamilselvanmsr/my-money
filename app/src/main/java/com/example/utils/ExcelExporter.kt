@@ -1,11 +1,13 @@
 package com.example.utils
 
+import com.example.computeWalletBalances
 import com.example.data.Account
 import com.example.data.CustomCategory
 import com.example.data.TransactionEntry
 import com.example.data.CategoryResolver
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
@@ -154,9 +156,11 @@ object ExcelExporter {
     fun exportToExcelBytes(
         transactions: List<TransactionEntry>,
         accounts: List<Account>,
-        customCategories: List<CustomCategory>
+        customCategories: List<CustomCategory>,
+        decimals: Int = 2,
+        indianFormat: Boolean = false
     ): ByteArray {
-        val sections = buildMonthlySections(transactions, customCategories)
+        val sections = buildMonthlySections(transactions, accounts, customCategories)
         val generatedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
 
         // ── Compute actual account balances (mirrors computeWalletBalances logic) ──
@@ -236,10 +240,14 @@ object ExcelExporter {
         // Raw quote characters here — escapeXml() in StyleSheetBuilder.toXml() escapes them to
         // &quot; when serializing. Passing already-escaped &quot; here double-escaped it to
         // &amp;quot;, corrupting the format code and making Excel show every amount as #VALUE!.
-        val currencyFmt = styles.numFmt("\"\u20b9\"#,##0.00;[Red]\\-\"\u20b9\"#,##0.00")
+        // Grouping/decimals follow the same Indian/Global + decimal-places setting used in-app,
+        // instead of a hardcoded Global 2-decimal pattern.
+        val intPart = if (indianFormat) "#,##,##0" else "#,##0"
+        val decPart = if (decimals <= 0) "" else "." + "0".repeat(decimals)
+        val currencyFmt = styles.numFmt("\"\u20b9\"$intPart$decPart;[Red]\\-\"\u20b9\"$intPart$decPart")
         // Balance Sync deltas are corrections, not real expenses — negative values print in the
         // normal text color (no red) so they don't read as if money was spent.
-        val syncFmt = styles.numFmt("+\"\u20b9\"#,##0.00;\\-\"\u20b9\"#,##0.00")
+        val syncFmt = styles.numFmt("+\"\u20b9\"$intPart$decPart;\\-\"\u20b9\"$intPart$decPart")
         val pctFmt = styles.numFmt("0.0%")
 
         val whiteBold = styles.font(11, bold = true, argb = "FFFFFFFF")
@@ -387,7 +395,10 @@ object ExcelExporter {
             CellV.Str("Income (all-time)", hdrTeal), CellV.Str("Expense (all-time)", hdrPurp),
             CellV.Str("Tx Count", hdrBlue)
         )
-        accounts.forEachIndexed { idx, acc ->
+        // Bank Accounts, Credit Cards, Wallets, Cash — instead of the DB's alphabetical
+        // order — matching how the Accounts Center groups them in-app.
+        val orderedAccounts = accounts.sortedBy { accountTypeSortOrder(it.type) }
+        orderedAccounts.forEachIndexed { idx, acc ->
             val alt = idx % 2 != 0
             val rowS = if (alt) rowAlt else rowW
             val bal = computedBalances[acc.name] ?: acc.balance
@@ -437,7 +448,7 @@ object ExcelExporter {
                 CellV.Str("Account", hdrNavy), CellV.Str("Opening Balance", hdrBlue),
                 CellV.Str("Closing Balance", hdrBlue), CellV.Str("Net Change", hdrPurp)
             )
-            accounts.forEachIndexed { idx, acc ->
+            orderedAccounts.forEachIndexed { idx, acc ->
                 val mb = accountMonthlyBalances[acc.name].orEmpty().find { it.monthKey == s.monthKey }
                     ?: AccountMonthBalance(s.monthKey, acc.balance, acc.balance)
                 val alt = idx % 2 != 0
@@ -684,17 +695,36 @@ object ExcelExporter {
 
     private fun buildMonthlySections(
         transactions: List<TransactionEntry>,
+        accounts: List<Account>,
         customCategories: List<CustomCategory>
     ): List<MonthlyExportSection> {
         val monthFormat = SimpleDateFormat("yyyy-MM", Locale.getDefault())
         val grouped = transactions.groupBy { monthFormat.format(Date(it.timestamp)) }.toSortedMap()
         val sections = mutableListOf<MonthlyExportSection>()
-        var carryOver = 0.0
+        // Opening/closing are the REAL net wallet balance (same logic used everywhere else in
+        // the app — account base balances, BALANCE_UPDATE syncs, TRANSFERs), not a running sum
+        // of income minus expense, which silently drifts from reality once any sync/adjustment
+        // ever touched an account.
+        fun monthBounds(monthKey: String): Pair<Long, Long> {
+            val (y, m) = monthKey.split("-").map { it.toInt() }
+            val cal = Calendar.getInstance()
+            cal.clear()
+            cal.set(y, m - 1, 1, 0, 0, 0)
+            val start = cal.timeInMillis
+            cal.add(Calendar.MONTH, 1)
+            cal.add(Calendar.MILLISECOND, -1)
+            return start to cal.timeInMillis
+        }
+        fun netWalletBalanceAt(cutoff: Long): Double =
+            computeWalletBalances(transactions.filter { it.timestamp <= cutoff }, accounts, carryOverPreviousAmount = true, consolidate = false)
+                .values.sum()
         grouped.forEach { (monthKey, monthTx) ->
             val income = monthTx.filter { it.type == "INCOME" }.sumOf { it.amount }
             val expense = monthTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
             val net = income - expense
-            val closing = carryOver + net
+            val (monthStart, monthEnd) = monthBounds(monthKey)
+            val opening = netWalletBalanceAt(monthStart - 1)
+            val closing = netWalletBalanceAt(monthEnd)
             val expTx = monthTx.filter { it.type == "EXPENSE" }
             val totExp = expTx.sumOf { it.amount }
             val breakdown = expTx.groupBy { it.category }.map { (cat, entries) ->
@@ -717,14 +747,21 @@ object ExcelExporter {
                     percentage = if (totInc > 0.0) tot / totInc else 0.0
                 )
             }.sortedByDescending { it.total }
-            sections += MonthlyExportSection(monthKey, carryOver, income, expense, net, closing, monthTx, breakdown, incomeBreakdown)
-            carryOver = closing
+            sections += MonthlyExportSection(monthKey, opening, income, expense, net, closing, monthTx, breakdown, incomeBreakdown)
         }
         return sections
     }
 
     private fun sanitizeWorksheetName(name: String): String =
         name.replace(Regex("[\\\\/?*\\[\\]:]"), "-").take(31)
+
+    private fun accountTypeSortOrder(type: String): Int = when (type) {
+        "BANK", "DEBIT_CARD" -> 0
+        "CREDIT_CARD" -> 1
+        "WALLET" -> 2
+        "CASH" -> 3
+        else -> 4
+    }
 
     /** Month-by-month opening/closing balance per account, carrying the running balance
      * forward across months and resetting it whenever a Balance Sync snapshot occurs. */

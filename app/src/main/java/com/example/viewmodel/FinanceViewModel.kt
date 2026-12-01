@@ -89,37 +89,35 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private fun budgetAlertActiveKey(monthYear: String, category: String) = "budget_alert_${monthYear}_${category.uppercase(Locale.getDefault())}_active"
     private fun budgetAlertLastSpentKey(monthYear: String, category: String) = "budget_alert_${monthYear}_${category.uppercase(Locale.getDefault())}_last_spent"
 
-    /** Short confirmation tone played after a delete action — wrapped in try/catch since a
-     *  missing audio route (silent mode, no audio HAL on some emulators) must never crash
-     *  the delete itself. Routed through STREAM_MUSIC (media volume) rather than
+    /** Plays a short bundled WAV chime on STREAM_MUSIC (media volume) rather than
      *  STREAM_NOTIFICATION, since plenty of users mute their notification sound/volume
-     *  entirely while still keeping media volume up — the same reason real payment apps
-     *  play their success/action sounds on the media stream, not the notification one.
-     *  A single short descending DTMF tone — distinct, quick "removed" feel without being
-     *  a harsh alarm-style beep. */
-    private fun playDeleteSound() {
+     *  entirely while keeping media volume up — the same stream real payment apps
+     *  (PhonePe/Paytm/Google Pay) use for their confirmation sounds. Wrapped in
+     *  try/catch since a missing audio route must never crash the calling action. */
+    private fun playChime(resId: Int) {
         try {
-            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90)
-            toneGen.startTone(android.media.ToneGenerator.TONE_DTMF_2, 110)
-            viewModelScope.launch {
-                kotlinx.coroutines.delay(160)
-                toneGen.release()
-            }
+            val player = android.media.MediaPlayer()
+            player.setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            val afd = getApplication<Application>().resources.openRawResourceFd(resId)
+            player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            player.setOnCompletionListener { it.release() }
+            player.setOnErrorListener { mp, _, _ -> mp.release(); true }
+            player.prepare()
+            player.start()
         } catch (_: Throwable) { }
     }
 
-    /** Upbeat two-tone chime used for "scan inbox complete" — same STREAM_MUSIC reasoning
-     *  as [playDeleteSound]. */
-    private fun playScanCompleteSound() {
-        try {
-            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90)
-            toneGen.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 200)
-            viewModelScope.launch {
-                kotlinx.coroutines.delay(250)
-                toneGen.release()
-            }
-        } catch (_: Throwable) { }
-    }
+    /** Soft descending "removed" cue played after a delete action. */
+    private fun playDeleteSound() = playChime(com.example.R.raw.tx_delete)
+
+    /** Upbeat ascending bell chime used for "scan inbox complete" and transaction saves. */
+    private fun playScanCompleteSound() = playChime(com.example.R.raw.tx_success)
     private val db = FinanceDatabase.getDatabase(application)
     private val repository = FinanceRepository(db.financeDao())
     private val createdAccountsCache = mutableMapOf<String, String>()
@@ -202,14 +200,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun setConsolidateAccounts(value: Boolean) {
         _consolidateAccounts.value = value
         prefs.edit().putBoolean("consolidate_accounts", value).apply()
-    }
-
-    // ── Credit card detail display ─────────────────────────────────────────────
-    private val _showCreditCardDetails = MutableStateFlow(prefs.getBoolean("show_credit_card_details", false))
-    val showCreditCardDetails: StateFlow<Boolean> = _showCreditCardDetails.asStateFlow()
-    fun setShowCreditCardDetails(v: Boolean) {
-        _showCreditCardDetails.value = v
-        prefs.edit().putBoolean("show_credit_card_details", v).apply()
     }
 
     // ── Account amount decimal places (Accounts tab + visibility list) — 0/1/2 ────

@@ -101,6 +101,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.*
+import com.example.utils.UpcomingDoneEntry
+import com.example.utils.UpcomingSchedule
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.theme.darkAppColors
@@ -258,10 +260,10 @@ fun headlineAmountFontSize(formatted: String): TextUnit = when {
 private val AMOUNT_DECIMAL_REGEX = Regex("""\.\d+(?![\d\p{L}%])""")
 
 /** Renders a formatted amount (e.g. "-₹1,00,000.00 extra") with its decimal portion at 0.6x
- * the surrounding size and in a dimmed [decimalColor], so "1,00,000" reads as the prominent
- * figure and ".00" sits smaller and quieter beside it, like most finance apps. Any sign/
- * currency prefix and trailing suffix text keep the full size untouched, and compact values
- * ("₹1.8K") are left as-is — see [AMOUNT_DECIMAL_REGEX]. */
+ * the surrounding size and in [decimalColor], so "1,00,000" reads as the prominent figure and
+ * ".00" sits smaller and quieter beside it, like most finance apps. Any sign/currency prefix
+ * and trailing suffix text keep the full size untouched, and compact values ("₹1.8K") are
+ * left as-is — see [AMOUNT_DECIMAL_REGEX]. */
 fun amountAnnotatedString(formatted: String, decimalScale: Float = 0.6f, decimalColor: Color = Color.Unspecified): AnnotatedString {
     val match = AMOUNT_DECIMAL_REGEX.findAll(formatted).lastOrNull() ?: return AnnotatedString(formatted)
     return buildAnnotatedString {
@@ -273,9 +275,11 @@ fun amountAnnotatedString(formatted: String, decimalScale: Float = 0.6f, decimal
     }
 }
 
-/** Drop-in replacement for `Text(formattedAmount, ...)` that shrinks and dims the decimal
- * portion — see [amountAnnotatedString]. Accepts the same common styling params used across
- * the app's amount displays. */
+/** Drop-in replacement for `Text(formattedAmount, ...)` that shrinks the decimal portion and
+ * draws it in the theme's light grey (the same tertiary color as the Records timestamps) — see
+ * [amountAnnotatedString]. Accepts the same common styling params used across the app's amount
+ * displays; pass [decimalColor] for an amount drawn on a colored background (e.g. a chart
+ * tooltip), where that grey wouldn't read well. */
 @Composable
 fun AmountText(
     text: String,
@@ -286,18 +290,12 @@ fun AmountText(
     lineHeight: TextUnit = TextUnit.Unspecified,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
-    textAlign: TextAlign? = null
+    textAlign: TextAlign? = null,
+    decimalColor: Color = Color.Unspecified
 ) {
-    // Resolved the same way Text() resolves its own color (explicit → text style → content
-    // color), so the dimmed decimals are always a faded version of the figure's actual color.
-    val styleColor = LocalTextStyle.current.color
-    val baseColor = when {
-        color != Color.Unspecified -> color
-        styleColor != Color.Unspecified -> styleColor
-        else -> LocalContentColor.current
-    }
-    val decimalColor = baseColor.copy(alpha = baseColor.alpha * 0.6f)
-    val annotated = remember(text, decimalColor) { amountAnnotatedString(text, decimalColor = decimalColor) }
+    val themeDecimalColor = LocalAppColors.current.textTertiary
+    val resolvedDecimalColor = if (decimalColor != Color.Unspecified) decimalColor else themeDecimalColor
+    val annotated = remember(text, resolvedDecimalColor) { amountAnnotatedString(text, decimalColor = resolvedDecimalColor) }
     Text(
         text = annotated,
         modifier = modifier,
@@ -473,6 +471,9 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDeepLinkIntent(intent)
+        // Only a fresh start shows the overdue reminder: no saved state means the app wasn't just
+        // recreated (rotation) or restored after Android reclaimed it in the background.
+        if (savedInstanceState == null) financeViewModel.showOverduePromptOnLaunch()
         enableEdgeToEdge()
         setContent {
             val vm: FinanceViewModel = financeViewModel
@@ -821,8 +822,21 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     val budgetsListState    = rememberLazyListState()
     val accountsListState   = rememberLazyListState()
     val smsScanListState    = rememberLazyListState()
+    // The add button hides while the Records list is scrolled somewhere in the middle (so it
+    // doesn't cover rows) and fades back in once the list has rested there for 7 seconds.
+    var fabRested by remember { mutableStateOf(true) }
+    LaunchedEffect(dashboardListState) {
+        snapshotFlow { dashboardListState.isScrollInProgress }.collectLatest { scrolling ->
+            if (scrolling) {
+                fabRested = false
+            } else {
+                delay(7_000)
+                fabRested = true
+            }
+        }
+    }
     val fabAlpha by animateFloatAsState(
-        targetValue = if (currentTab == AppTab.DASHBOARD &&
+        targetValue = if (currentTab == AppTab.DASHBOARD && !fabRested &&
             dashboardListState.canScrollBackward && dashboardListState.canScrollForward) 0f else 1f,
         animationSpec = tween(durationMillis = 250),
         label = "FabAlpha"
@@ -837,6 +851,14 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     var showProUpgradeDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
     var showNotificationsPanel by remember { mutableStateOf(false) }
+    var showUpcomingScreen by remember { mutableStateOf(false) }
+    // Upcoming items that are overdue or due within the next 7 days — the top-bar badge count.
+    val recurringForBadge by viewModel.allRecurringTransactions.collectAsStateWithLifecycle()
+    val badgeTodayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+    val upcomingDueSoonCount = remember(recurringForBadge, badgeTodayStart) {
+        val horizon = Calendar.getInstance().apply { timeInMillis = badgeTodayStart; add(Calendar.DAY_OF_YEAR, 8) }.timeInMillis
+        recurringForBadge.count { rec -> !rec.autoLog && (UpcomingSchedule.nextDue(rec)?.let { it < horizon } ?: false) }
+    }
     var expandedNotificationIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     // Set when the user taps "Create missing entry" on a Balance Sync notification whose
     // reported balance didn't match what the app's own transaction history predicted —
@@ -856,6 +878,10 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             is com.example.viewmodel.FinanceViewModel.PendingDeepLink.Budget -> {
                 currentTab = AppTab.BUDGETS
                 highlightBudgetCategory = link.categoryKey
+                viewModel.clearPendingDeepLink()
+            }
+            is com.example.viewmodel.FinanceViewModel.PendingDeepLink.Upcoming -> {
+                showUpcomingScreen = true
                 viewModel.clearPendingDeepLink()
             }
             null -> {}
@@ -968,6 +994,28 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                 modifier = Modifier.weight(1f, fill = false)
                             )
                         }
+                        // ── Upcoming (planned bills & income) ──────────────────
+                        BadgedBox(
+                            badge = {
+                                if (upcomingDueSoonCount > 0) Badge(
+                                    containerColor = Color(0xFFF59E0B),
+                                    contentColor = Color(0xFF060A12)
+                                ) {
+                                    Text(
+                                        if (upcomingDueSoonCount > 99) "99+" else upcomingDueSoonCount.toString(),
+                                        fontSize = 9.sp, fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        ) {
+                            IconButton(onClick = { showUpcomingScreen = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Event,
+                                    contentDescription = "Upcoming",
+                                    tint = if (upcomingDueSoonCount > 0) c.accent else c.textSecondary
+                                )
+                            }
+                        }
                         // ── Notification bell ─────────────────────────────────
                         val unreadCount = notifications.count { !it.isRead }
                         BadgedBox(
@@ -1019,7 +1067,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                 val proLabel = when {
                                     isPaidMain && proExpiresAt > 0L -> {
                                         val days = ((proExpiresAt - System.currentTimeMillis()) / 86_400_000L).coerceAtLeast(0L)
-                                        "✦ Pro Trial — ${days}d left"
+                                        "✦ Pro Trial ${days}d left"
                                     }
                                     isPaidMain -> "✦ AutoLedger Pro"
                                     else -> "Upgrade to Pro"
@@ -1365,7 +1413,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                         onHighlightConsumed = { highlightBudgetCategory = null }
                     )
                     AppTab.ANALYTICS -> AnalyticsScreen(viewModel, analyticsListState)
-                    AppTab.ACCOUNT   -> AccountScreen(viewModel, accountsListState)
+                    AppTab.ACCOUNT   -> AccountScreen(viewModel, accountsListState, isCurrentTab = currentTab == AppTab.ACCOUNT)
                     AppTab.AUTO_SCAN -> AutoScanHubScreen(
                         viewModel, smsScanListState,
                         autoRequestSmsPermission = triggerAutoSmsPermissionRequest,
@@ -1688,6 +1736,29 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             dismissButton = {
                 TextButton(onClick = { pendingSyncAdjustment = null }) { Text("Cancel") }
             }
+        )
+    }
+
+    if (showUpcomingScreen) {
+        UpcomingScreen(viewModel = viewModel, onDismiss = { showUpcomingScreen = false })
+    }
+
+    // Overdue reminder shown on each fresh app start (see FinanceViewModel.showOverduePromptOnLaunch);
+    // opening Upcoming by any route already shows those items, so it dismisses the reminder too (keyed on
+    // both, in case the reminder loads after a notification tap already opened Upcoming).
+    val overduePrompt by viewModel.overduePrompt.collectAsStateWithLifecycle()
+    LaunchedEffect(showUpcomingScreen, overduePrompt) {
+        if (showUpcomingScreen && overduePrompt.isNotEmpty()) viewModel.dismissOverduePrompt()
+    }
+    if (overduePrompt.isNotEmpty() && !showUpcomingScreen) {
+        OverdueReminderDialog(
+            viewModel = viewModel,
+            items = overduePrompt,
+            onView = {
+                viewModel.dismissOverduePrompt()
+                showUpcomingScreen = true
+            },
+            onLater = { viewModel.dismissOverduePrompt() }
         )
     }
 
@@ -2522,15 +2593,27 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             FilterChip(
                                 selected = sel,
                                 onClick = { filterTypes = if (sel) filterTypes - t else filterTypes + t },
-                                label = { Text(t.lowercase().replaceFirstChar { it.uppercase() }, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = {
+                                    Text(
+                                        t.lowercase().replaceFirstChar { it.uppercase() },
+                                        fontSize = 12.sp,
+                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                // Explicit tint — otherwise an unselected chip's icon falls back to the
+                                // Material primary color and the chip reads as already selected.
+                                leadingIcon = {
+                                    Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = if (sel) color else c.textTertiary)
+                                },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = color.copy(alpha = 0.18f), selectedLabelColor = color,
-                                    containerColor = c.divider, labelColor = c.textSecondary
+                                    containerColor = Color.Transparent, labelColor = c.textSecondary
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true, selected = sel,
-                                    selectedBorderColor = color.copy(0.4f), borderColor = c.text.copy(0.1f)
+                                    selectedBorderColor = color, borderColor = c.text.copy(alpha = 0.15f)
                                 )
                             )
                         }
@@ -3467,6 +3550,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
     } else recalcCategoryTotals
     val displayOverviewTotal = if (analyticsShowBudgetedOnly) displayCategoryTotals.sumOf { it.total }
         else if (analyticsCategoryFilter.isEmpty()) totalOverviewSum else filteredOverviewTotal
+    // "Budgeted Only" can hide every category of a period whose spending sits entirely in
+    // unbudgeted categories — say so instead of the misleading "No data" message.
+    val budgetedOnlyHidesAll = analyticsShowBudgetedOnly && displayCategoryTotals.isEmpty() && recalcCategoryTotals.isNotEmpty()
     // Category-filtered transactions for flow & account analysis.
     // "Budgeted Only" has no UI toggle in Account Analysis (the category-filter icon is
     // only shown for the Overview/Flow modes), so it must never silently apply there —
@@ -3764,7 +3850,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         totalLabel = "Total Spent",
                         breakdownLabel = "CATEGORY WISE BREAKDOWN",
                         percentSuffix = "of expenses",
-                        emptyMessage = "No expense data available for this period.",
+                        emptyMessage = if (budgetedOnlyHidesAll) {
+                            "No spending in budgeted categories for this period. Pick \"All Categories\" in the category filter to see everything."
+                        } else "No expense data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
                         budgetedCategoryNames = budgetedCatNamesForFilter,
@@ -3783,7 +3871,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         totalLabel = "Total Received",
                         breakdownLabel = "INCOME BREAKDOWN",
                         percentSuffix = "of income",
-                        emptyMessage = "No income data available for this period.",
+                        emptyMessage = if (budgetedOnlyHidesAll) {
+                            "No income in budgeted categories for this period. Pick \"All Categories\" in the category filter to see everything."
+                        } else "No income data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
                         budgetedCategoryNames = budgetedCatNamesForFilter,
@@ -5329,7 +5419,13 @@ private fun AnalyticsFlowSection(
                                 ) {
                                     Text(point.fullLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                     Text("\u00b7", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-                                    AmountText(decFormat.format(activeValue), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    AmountText(
+                                        decFormat.format(activeValue),
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        decimalColor = Color.White.copy(alpha = 0.7f)
+                                    )
                                 }
                             }
                         }
@@ -6165,6 +6261,9 @@ fun BudgetsScreen(
     var showBudgetKebabFor by remember { mutableStateOf<String?>(null) }
     val budgetScreenCtx = LocalContext.current
     val showBudgetedOnly by viewModel.budgetShowBudgetedOnly.collectAsStateWithLifecycle()
+    // The toggle is Pro-only (non-Pro users can't switch it), so its filtering must only apply
+    // when it's actually usable — the saved preference alone isn't enough.
+    val budgetedOnlyActive = showBudgetedOnly && isPaid
     val activeCategoryTypeTab by viewModel.budgetCategoryTab.collectAsStateWithLifecycle()
     var categoryOrderKeys by remember(activeCategoryTypeTab) { mutableStateOf<List<String>>(emptyList()) }
     var draggingItemKey by remember { mutableStateOf<String?>(null) }
@@ -6424,7 +6523,7 @@ fun BudgetsScreen(
         val globalBudgetLimit = activeBudgets
             .filter { expenseCatNames.contains(it.category.lowercase()) }
             .sumOf { it.amountLimit }
-        val globalBudgetSpend = if (showBudgetedOnly) {
+        val globalBudgetSpend = if (budgetedOnlyActive) {
             monthExpenses.filter { tx -> budgetCategoryNames.contains(tx.category.lowercase()) }.sumOf { it.amount }
         } else {
             monthExpenses.sumOf { it.amount }
@@ -6537,7 +6636,7 @@ fun BudgetsScreen(
             val incomeReceivedTotal = txs.filter {
                 val txMonth = sdfMonth.format(Date(it.timestamp))
                 txMonth == rawMonthYear && it.type == "INCOME" &&
-                    (!showBudgetedOnly || incomeBudgetCatNames.contains(it.category.lowercase()))
+                    (!budgetedOnlyActive || incomeBudgetCatNames.contains(it.category.lowercase()))
             }.sumOf { it.amount }
             if (incomeExpectedTotal > 0) {
                 item {
@@ -7857,7 +7956,7 @@ fun BudgetsScreen(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememberLazyListState()) {
+fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememberLazyListState(), isCurrentTab: Boolean = true) {
     val c = LocalAppColors.current
     val txs by viewModel.allTransactions.collectAsStateWithLifecycle()
     val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
@@ -7893,6 +7992,63 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     val creditCardAccounts = activeAccounts.filter { it.type == "CREDIT_CARD" }
     val walletAccounts = activeAccounts.filter { it.type == "WALLET" }
     val cashAccounts = activeAccounts.filter { it.type == "CASH" }
+
+    // Cards without a credit limit can't show Available credit properly, so nudge the user to
+    // set one: once per app launch, and only while this tab is really on screen (the pager also
+    // composes it as a neighbouring page). A shared-limit card is covered when any card in its
+    // group has the limit (see ccAvailableAmt).
+    val ccGroupLimits = creditCardAccounts.groupBy { it.sharedLimitGroupId ?: it.id }.mapValues { (_, cards) -> cards.maxOf { it.creditLimit } }
+    val cardsWithoutLimit = creditCardAccounts.filter { (ccGroupLimits[it.sharedLimitGroupId ?: it.id] ?: 0.0) <= 0.0 }
+    var showCreditLimitPrompt by remember { mutableStateOf(false) }
+    LaunchedEffect(isCurrentTab, cardsWithoutLimit.isNotEmpty()) {
+        if (isCurrentTab && cardsWithoutLimit.isNotEmpty() && !viewModel.creditLimitPromptShown) {
+            viewModel.creditLimitPromptShown = true
+            showCreditLimitPrompt = true
+        }
+    }
+    if (showCreditLimitPrompt && cardsWithoutLimit.isNotEmpty()) {
+        val names = cardsWithoutLimit.map { it.name }
+        val namesText = if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " and " + names.last()
+        AlertDialog(
+            onDismissRequest = { showCreditLimitPrompt = false },
+            title = { Text(if (names.size == 1) "Set a credit limit" else "Set credit limits", fontWeight = FontWeight.Bold, color = c.text) },
+            text = {
+                Text(
+                    if (names.size == 1) {
+                        "$namesText doesn't have a credit limit yet. Set one so Available credit is shown correctly."
+                    } else {
+                        "$namesText don't have a credit limit yet. Set them so Available credit is shown correctly."
+                    },
+                    color = c.textSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCreditLimitPrompt = false
+                        selectedAccountForEdit = cardsWithoutLimit.first()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Set now", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Button(
+                    onClick = { showCreditLimitPrompt = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Later", fontWeight = FontWeight.Bold)
+                }
+            },
+            containerColor = c.surface,
+            // No tonal elevation, so the dark theme doesn't tint the window blue (as in ModernDialogFrame).
+            tonalElevation = 0.dp
+        )
+    }
 
     // Single source of truth: the SAME `walletsBalances` figure Edit Account shows as
     // "Current Balance" (a negative balance = amount owed). Previously this tried to trust the
@@ -9142,13 +9298,16 @@ fun AutoScanHubScreen(
     val customCatsForMerchant by viewModel.allCustomCategories.collectAsStateWithLifecycle()
     // Build via CategoryResolver.getAll so custom overrides of standard categories appear only
     // once (with the correct display name), not as both a standard entry AND a custom entry.
+    // Expense categories first, then income ones — a rule can target either; an income rule only
+    // ever re-categorizes incoming money (see applyMerchantRulesToCategory).
     val allMerchantCategoryOptions = remember(customCatsForMerchant) {
         CategoryResolver.getAll(customCatsForMerchant)
-            .filter { it.type == "EXPENSE" }
-            .sortedBy { it.displayName }
+            .filter { it.type == "EXPENSE" || it.type == "INCOME" }
+            .sortedWith(compareBy({ if (it.type == "INCOME") 1 else 0 }, { it.displayName }))
     }
     var merchantPatternInput by remember { mutableStateOf("") }
     var merchantCategoryInput by remember { mutableStateOf("") }
+    var merchantCategoryTypeInput by remember { mutableStateOf("EXPENSE") }
     var merchantCategoryDropdownExpanded by remember { mutableStateOf(false) }
     // Secret tap counter for the security badge icon
     val parserKeyRulesVisible by viewModel.parserKeyRulesVisible.collectAsStateWithLifecycle()
@@ -9632,8 +9791,8 @@ fun AutoScanHubScreen(
 
                     // Category picker — OutlinedTextField style with icon + dropdown
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        val selectedResolved = remember(merchantCategoryInput, allMerchantCategoryOptions) {
-                            allMerchantCategoryOptions.firstOrNull { it.name == merchantCategoryInput }
+                        val selectedResolved = remember(merchantCategoryInput, merchantCategoryTypeInput, allMerchantCategoryOptions) {
+                            allMerchantCategoryOptions.firstOrNull { it.name == merchantCategoryInput && it.type == merchantCategoryTypeInput }
                         }
                         OutlinedTextField(
                             value = selectedResolved?.displayName ?: "",
@@ -9673,8 +9832,18 @@ fun AutoScanHubScreen(
                             shadowElevation = 10.dp,
                             modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)
                         ) {
-                            allMerchantCategoryOptions.forEach { cat ->
-                                val isSelected = cat.name == merchantCategoryInput
+                            allMerchantCategoryOptions.forEachIndexed { optIdx, cat ->
+                                if (optIdx == 0 || allMerchantCategoryOptions[optIdx - 1].type != cat.type) {
+                                    Text(
+                                        if (cat.type == "INCOME") "INCOME CATEGORIES" else "EXPENSE CATEGORIES",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp,
+                                        color = if (cat.type == "INCOME") c.income else c.expense,
+                                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (optIdx == 0) 4.dp else 10.dp, bottom = 2.dp)
+                                    )
+                                }
+                                val isSelected = cat.name == merchantCategoryInput && cat.type == merchantCategoryTypeInput
                                 DropdownMenuItem(
                                     text = {
                                         Row(
@@ -9690,7 +9859,11 @@ fun AutoScanHubScreen(
                                                 tint = Color(0xFF7C4DFF), modifier = Modifier.size(14.dp))
                                         }
                                     },
-                                    onClick = { merchantCategoryInput = cat.name; merchantCategoryDropdownExpanded = false }
+                                    onClick = {
+                                        merchantCategoryInput = cat.name
+                                        merchantCategoryTypeInput = cat.type
+                                        merchantCategoryDropdownExpanded = false
+                                    }
                                 )
                             }
                         }
@@ -9700,9 +9873,10 @@ fun AutoScanHubScreen(
                     Button(
                         onClick = {
                             if (merchantPatternInput.isNotBlank() && merchantCategoryInput.isNotBlank()) {
-                                viewModel.addMerchantCategoryRule(merchantPatternInput.trim(), merchantCategoryInput.trim())
+                                viewModel.addMerchantCategoryRule(merchantPatternInput.trim(), merchantCategoryInput.trim(), merchantCategoryTypeInput)
                                 merchantPatternInput = ""
                                 merchantCategoryInput = ""
+                                merchantCategoryTypeInput = "EXPENSE"
                             }
                         },
                         enabled = merchantPatternInput.isNotBlank() && merchantCategoryInput.isNotBlank(),
@@ -9720,18 +9894,45 @@ fun AutoScanHubScreen(
                         HorizontalDivider(color = c.divider)
                         Text("Active Rules (${merchantRules.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
                         Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                            merchantRules.forEachIndexed { idx, (pattern, category) ->
+                            merchantRules.forEachIndexed { idx, rule ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(pattern, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.accent, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(
+                                            rule.pattern,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = c.accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
                                         Text("→", fontSize = 11.sp, color = c.textTertiary, modifier = Modifier.padding(horizontal = 6.dp))
-                                        Text(category, fontSize = 12.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text(
+                                            rule.category,
+                                            fontSize = 12.sp,
+                                            color = c.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (rule.type == "INCOME") {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                "INCOME",
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = c.income,
+                                                modifier = Modifier
+                                                    .background(c.income.copy(alpha = 0.15f), RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
                                     }
                                     IconButton(
-                                        onClick = { viewModel.removeMerchantCategoryRule(pattern) },
+                                        onClick = { viewModel.removeMerchantCategoryRule(rule.pattern, rule.type) },
                                         modifier = Modifier.size(28.dp)
                                     ) {
                                         Icon(Icons.Default.Close, contentDescription = "Remove", tint = c.expense, modifier = Modifier.size(14.dp))
@@ -11445,7 +11646,10 @@ private fun ModernDialogFrame(
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = c.surface,
-                tonalElevation = 6.dp,
+                // No tonal elevation: Material 3 tints a surface that equals its own scheme surface
+                // (Dark and Light) with the primary color, so these dialogs looked blue-blended
+                // instead of the theme's surface like the other windows. The shadow keeps the depth.
+                tonalElevation = 0.dp,
                 shadowElevation = 12.dp,
                 modifier = Modifier
                     .fillMaxWidth(0.92f)
@@ -14000,4 +14204,758 @@ private fun countDirectionChanges(values: List<Float>, minDelta: Float = 15f): I
         }
     }
     return changes
+}
+
+// ── Upcoming (planned income & expenses) ─────────────────────────────────────
+// Reminders for future bills/income kept apart from transactions (see UpcomingSchedule), so
+// they never change account balances, Records, Analytics or Budgets.
+
+private fun upcomingRepeatLabel(frequency: String): String = when (frequency) {
+    "WEEKLY" -> "Repeats weekly"
+    "MONTHLY" -> "Repeats monthly"
+    "YEARLY" -> "Repeats yearly"
+    else -> "One-time"
+}
+
+private fun upcomingDayLabel(millis: Long): String {
+    val sameYear = Calendar.getInstance().get(Calendar.YEAR) == Calendar.getInstance().apply { timeInMillis = millis }.get(Calendar.YEAR)
+    return SimpleDateFormat(if (sameYear) "d MMM" else "d MMM yyyy", Locale.getDefault()).format(Date(millis))
+}
+
+/** "This month" / "Next month" / "Last month", else "MMMM yyyy", for the month containing [millis]. */
+private fun upcomingMonthLabel(millis: Long): String {
+    val now = Calendar.getInstance()
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return when ((cal.get(Calendar.YEAR) - now.get(Calendar.YEAR)) * 12 + cal.get(Calendar.MONTH) - now.get(Calendar.MONTH)) {
+        0 -> "This month"
+        1 -> "Next month"
+        -1 -> "Last month"
+        else -> SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(millis))
+    }
+}
+
+/** One row of the Upcoming screen — an item's next occurrence, or a Completed entry. */
+private data class UpcomingRowData(
+    val key: String,
+    val title: String,
+    val amount: Double,
+    val type: String,
+    val category: String,
+    val frequency: String,
+    val due: Long,
+    val item: RecurringTransaction? = null,
+    val entry: UpcomingDoneEntry? = null
+)
+
+@Composable
+private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
+    val c = LocalAppColors.current
+    val recurringAll by viewModel.allRecurringTransactions.collectAsStateWithLifecycle()
+    val history by viewModel.upcomingDoneHistory.collectAsStateWithLifecycle()
+    val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle()
+    val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
+    var showCompleted by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var showEditor by remember { mutableStateOf(false) }
+    var editorItem by remember { mutableStateOf<RecurringTransaction?>(null) }
+    var actionItem by remember { mutableStateOf<RecurringTransaction?>(null) }
+    var actionEntry by remember { mutableStateOf<UpcomingDoneEntry?>(null) }
+    var confirmDelete by remember { mutableStateOf<RecurringTransaction?>(null) }
+
+    val items = remember(recurringAll) { recurringAll.filter { !it.autoLog } }
+    val todayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+    fun matchesQuery(vararg fields: String?): Boolean {
+        val q = query.trim()
+        return q.isEmpty() || fields.any { it?.contains(q, ignoreCase = true) == true }
+    }
+    fun categoryName(name: String) = CategoryResolver.resolve(name, customCats).displayName
+    val rows: List<UpcomingRowData> = if (showCompleted) {
+        history.filter { matchesQuery(it.title, categoryName(it.category)) }
+            .sortedByDescending { it.dueDate }
+            .map { UpcomingRowData("done-${it.id}", it.title, it.amount, it.type, it.category, it.frequency, it.dueDate, entry = it) }
+    } else {
+        items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { due -> item to due } }
+            .filter { (item, _) -> matchesQuery(item.title, categoryName(item.category), item.note) }
+            .sortedBy { it.second }
+            .map { (item, due) -> UpcomingRowData("item-${item.id}", item.title, item.amount, item.type, item.category, item.frequency, due, item = item) }
+    }
+    // Rows are date-sorted, so groupBy keeps "overdue" (earliest) first on the Upcoming tab and the
+    // newest month first on the Completed tab.
+    val groups = rows.groupBy { row ->
+        if (!showCompleted && row.due < todayStart) "overdue" else SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(row.due))
+    }.toList()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
+        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+                Surface(shadowElevation = 6.dp, color = c.bg) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                            Text("Upcoming", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = c.text)
+                            Spacer(Modifier.height(1.dp))
+                            Text(
+                                "Planned bills & income · not counted in balances",
+                                fontSize = 11.sp,
+                                color = c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .padding(end = 5.dp)
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.text.copy(alpha = 0.07f))
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = c.text, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                HorizontalDivider(color = c.text.copy(alpha = 0.15f), thickness = 1.dp)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item(key = "tabs") {
+                        Surface(
+                            color = c.panelBg,
+                            shape = RoundedCornerShape(percent = 50),
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row {
+                                listOf(false to "Upcoming", true to "Completed").forEach { (completedTab, label) ->
+                                    val selected = showCompleted == completedTab
+                                    Text(
+                                        label,
+                                        color = if (selected) c.bg else c.textSecondary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(if (selected) c.accent else Color.Transparent)
+                                            .clickable { showCompleted = completedTab }
+                                            .padding(vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item(key = "search") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                placeholder = {
+                                    Text(if (showCompleted) "Search completed" else "Search upcoming", color = c.textTertiary, fontSize = 13.sp)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(18.dp)) },
+                                trailingIcon = if (query.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { query = "" }) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "Clear search",
+                                                tint = c.textTertiary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = c.text,
+                                    unfocusedTextColor = c.text,
+                                    focusedBorderColor = c.accent,
+                                    unfocusedBorderColor = c.border,
+                                    cursorColor = c.accent
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            // Add button right beside search, matching the field's height and corners.
+                            FilledIconButton(
+                                onClick = { editorItem = null; showEditor = true },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = c.accent, contentColor = c.bg),
+                                modifier = Modifier.size(56.dp)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Add upcoming", modifier = Modifier.size(26.dp))
+                            }
+                        }
+                    }
+                    if (groups.isEmpty()) {
+                        item(key = "empty") {
+                            val (emptyTitle, emptyBody) = when {
+                                query.isNotBlank() -> "No matches" to "Try a different name, category or note."
+                                showCompleted -> "Nothing marked done yet" to "Items you mark as paid or received show up here."
+                                items.isEmpty() -> Pair(
+                                    "Nothing planned yet",
+                                    "Tap + to add upcoming bills, subscriptions or expected income. " +
+                                        "They're reminders only and never change account balances."
+                                )
+                                else -> "All caught up" to "Everything planned is marked done. Tap + to add something new."
+                            }
+                            Surface(
+                                color = c.panelBg,
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.Event, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(40.dp))
+                                    Text(emptyTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text, textAlign = TextAlign.Center)
+                                    Text(emptyBody, fontSize = 12.sp, color = c.textSecondary, textAlign = TextAlign.Center)
+                                }
+                            }
+                        }
+                    }
+                    groups.forEach { (groupKey, groupRows) ->
+                        item(key = "group-$showCompleted-$groupKey") {
+                            val isOverdue = groupKey == "overdue"
+                            val net = groupRows.sumOf { if (it.type == "INCOME") it.amount else -it.amount }
+                            Surface(
+                                color = c.cardBg,
+                                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+                                border = if (c.isBorderless) null else BorderStroke(1.dp, if (isOverdue) c.expense.copy(alpha = 0.55f) else c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            if (isOverdue) "Overdue" else upcomingMonthLabel(groupRows.first().due),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = if (isOverdue) c.expense else c.text,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        AmountText(
+                                            (if (net >= 0) "+" else "") + decFormat.format(net),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = if (net >= 0) c.income else c.expense
+                                        )
+                                    }
+                                    groupRows.forEachIndexed { rowIdx, row ->
+                                        if (rowIdx > 0) HorizontalDivider(color = c.divider)
+                                        UpcomingRow(
+                                            row = row,
+                                            decFormat = decFormat,
+                                            customCats = customCats,
+                                            todayStart = todayStart,
+                                            onClick = {
+                                                if (row.entry != null) actionEntry = row.entry else actionItem = row.item
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    actionItem?.let { item ->
+        val cat = CategoryResolver.resolve(item.category, customCats)
+        val due = UpcomingSchedule.nextDue(item)
+        val isIncome = item.type == "INCOME"
+        ModernDialogFrame(title = item.title, icon = cat.icon, iconColor = cat.color, onDismiss = { actionItem = null }) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(item.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 22.sp,
+                color = if (isIncome) c.income else c.expense
+            )
+            Text(
+                listOfNotNull(due?.let { "Due ${upcomingDayLabel(it)}" }, upcomingRepeatLabel(item.frequency), cat.displayName).joinToString(" · "),
+                fontSize = 12.sp,
+                color = c.textSecondary
+            )
+            item.note?.let { Text(it, fontSize = 12.sp, color = c.textTertiary) }
+            if (due != null) {
+                val after = UpcomingSchedule.nextDue(item.copy(lastExecutedDate = due))
+                Button(
+                    onClick = { viewModel.markUpcomingDone(item); actionItem = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.income, contentColor = c.bg),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isIncome) "Mark as received" else "Mark as paid", fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    if (after != null) "Next due after this: ${upcomingDayLabel(after)}" else "One-time, so it moves to Completed.",
+                    fontSize = 11.sp,
+                    color = c.textTertiary
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { editorItem = item; showEditor = true; actionItem = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Edit")
+                }
+                OutlinedButton(
+                    onClick = { confirmDelete = item; actionItem = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.expense.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.expense),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Delete")
+                }
+            }
+        }
+    }
+
+    actionEntry?.let { entry ->
+        val cat = CategoryResolver.resolve(entry.category, customCats)
+        val isIncome = entry.type == "INCOME"
+        val canUndo = UpcomingSchedule.undoableItem(entry, items) != null
+        ModernDialogFrame(title = entry.title, icon = cat.icon, iconColor = cat.color, onDismiss = { actionEntry = null }) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(entry.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 22.sp,
+                color = if (isIncome) c.income else c.expense
+            )
+            Text(
+                "${if (isIncome) "Received" else "Paid"} · due ${upcomingDayLabel(entry.dueDate)} · marked ${upcomingDayLabel(entry.doneAt)}",
+                fontSize = 12.sp,
+                color = c.textSecondary
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                if (canUndo) {
+                    Button(
+                        onClick = { viewModel.undoUpcomingDone(entry); actionEntry = null },
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Undo", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+                OutlinedButton(
+                    onClick = { viewModel.removeUpcomingDoneEntry(entry); actionEntry = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.expense.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.expense),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Remove", maxLines = 1)
+                }
+            }
+        }
+    }
+
+    confirmDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete \"${item.title}\"?", fontWeight = FontWeight.Bold, color = c.text) },
+            text = { Text("It's removed from Upcoming. Anything already marked done stays in Completed.", color = c.textSecondary, fontSize = 13.sp) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.deleteUpcomingItem(item); confirmDelete = null }) {
+                    Text("Delete", color = c.expense, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = null }) { Text("Cancel", color = c.textSecondary) }
+            },
+            containerColor = c.surface
+        )
+    }
+
+    if (showEditor) {
+        val editing = editorItem
+        UpcomingEditorDialog(
+            existing = editing,
+            customCats = customCats,
+            onSave = { title, amount, category, type, frequency, dueDate, note ->
+                viewModel.saveUpcomingItem(editing, title, amount, category, type, frequency, dueDate, note)
+                showEditor = false
+                editorItem = null
+            },
+            onDelete = editing?.let { item -> { confirmDelete = item; showEditor = false; editorItem = null } },
+            onDismiss = { showEditor = false; editorItem = null }
+        )
+    }
+}
+
+@Composable
+private fun UpcomingRow(
+    row: UpcomingRowData,
+    decFormat: DecimalFormat,
+    customCats: List<CustomCategory>,
+    todayStart: Long,
+    onClick: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val cat = remember(row.category, customCats) { CategoryResolver.resolve(row.category, customCats) }
+    val isIncome = row.type == "INCOME"
+    val completed = row.entry != null
+    val overdue = !completed && row.due < todayStart
+    val tomorrowStart = remember(todayStart) { Calendar.getInstance().apply { timeInMillis = todayStart; add(Calendar.DAY_OF_YEAR, 1) }.timeInMillis }
+    val dayAfterStart = remember(todayStart) { Calendar.getInstance().apply { timeInMillis = todayStart; add(Calendar.DAY_OF_YEAR, 2) }.timeInMillis }
+    val dueLabel = when {
+        completed -> "${upcomingDayLabel(row.due)} ✓"
+        overdue -> "Due ${upcomingDayLabel(row.due)}"
+        row.due < tomorrowStart -> "Today"
+        row.due < dayAfterStart -> "Tomorrow"
+        else -> upcomingDayLabel(row.due)
+    }
+    val status = if (completed) (if (isIncome) "Received · " else "Paid · ") else ""
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(row.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                status + upcomingRepeatLabel(row.frequency) + " · " + cat.displayName,
+                fontSize = 11.sp,
+                color = c.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Column(horizontalAlignment = Alignment.End) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(row.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 14.sp,
+                color = if (isIncome) c.income else c.expense,
+                maxLines = 1
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                dueLabel,
+                fontSize = 10.sp,
+                color = if (overdue) c.expense else c.textTertiary,
+                fontWeight = if (overdue) FontWeight.Bold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+/** Once-a-day in-app reminder listing Upcoming items that are past their date and not marked done. */
+@Composable
+private fun OverdueReminderDialog(
+    viewModel: FinanceViewModel,
+    items: List<RecurringTransaction>,
+    onView: () -> Unit,
+    onLater: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle()
+    val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
+    val todayStart = remember { UpcomingSchedule.startOfDay(System.currentTimeMillis()) }
+    val rows = remember(items) { items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { item to it } } }
+    val maxRows = 5
+    ModernDialogFrame(
+        title = if (rows.size == 1) "1 overdue item" else "${rows.size} overdue items",
+        icon = Icons.Default.Event,
+        iconColor = c.expense,
+        onDismiss = onLater,
+        actions = {
+            Spacer(Modifier.weight(1f))
+            Button(
+                onClick = onLater,
+                colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Later", fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = onView,
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("View", fontWeight = FontWeight.Bold)
+            }
+        }
+    ) {
+        Text("These are past their date and not marked as paid or received yet.", fontSize = 13.sp, color = c.textSecondary)
+        Column {
+            rows.take(maxRows).forEach { (item, due) ->
+                val isIncome = item.type == "INCOME"
+                val cat = CategoryResolver.resolve(item.category, customCats)
+                // Rounded so a 23 or 25 hour daylight-saving day still counts as one day.
+                val daysAgo = ((todayStart - UpcomingSchedule.startOfDay(due)) / 86_400_000.0).roundToInt().coerceAtLeast(1)
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(item.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${if (isIncome) "Expected" else "Due"} ${upcomingDayLabel(due)}, " +
+                                (if (daysAgo == 1) "1 day ago" else "$daysAgo days ago"),
+                            fontSize = 11.sp,
+                            color = c.expense
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    AmountText(
+                        (if (isIncome) "+" else "-") + decFormat.format(item.amount),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp,
+                        color = if (isIncome) c.income else c.expense,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        if (rows.size > maxRows) {
+            Text("And ${rows.size - maxRows} more.", fontSize = 12.sp, color = c.textTertiary)
+        }
+    }
+}
+
+@Composable
+private fun UpcomingEditorDialog(
+    existing: RecurringTransaction?,
+    customCats: List<CustomCategory>,
+    onSave: (title: String, amount: Double, category: String, type: String, frequency: String, dueDate: Long, note: String?) -> Unit,
+    onDelete: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val context = LocalContext.current
+    var type by remember { mutableStateOf(if (existing?.type == "INCOME") "INCOME" else "EXPENSE") }
+    var title by remember { mutableStateOf(existing?.title ?: "") }
+    var amountText by remember {
+        mutableStateOf(existing?.amount?.let { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } ?: "")
+    }
+    var category by remember { mutableStateOf(existing?.category ?: "OTHERS") }
+    var frequency by remember { mutableStateOf(existing?.frequency?.takeIf { it in UpcomingSchedule.FREQUENCIES } ?: "MONTHLY") }
+    // The date shown is the NEXT due date — saving restarts the schedule from it.
+    var dueDate by remember {
+        mutableStateOf(existing?.let { UpcomingSchedule.nextDue(it) ?: it.startDate } ?: UpcomingSchedule.startOfDay(System.currentTimeMillis()))
+    }
+    var note by remember { mutableStateOf(existing?.note ?: "") }
+    var showCategoryPicker by remember { mutableStateOf(false) }
+    val categoriesForType = remember(type, customCats) { CategoryResolver.getAll(customCats).filter { it.type == type } }
+    val selectedCat = remember(category, customCats) { CategoryResolver.resolve(category, customCats) }
+    val amount = amountText.replace(",", "").trim().toDoubleOrNull()
+    val canSave = title.isNotBlank() && amount != null && amount > 0.0
+    val pickerCtx = remember(c.isDark, context) {
+        android.view.ContextThemeWrapper(context, if (c.isDark) android.R.style.Theme_Material_Dialog else android.R.style.Theme_Material_Light_Dialog)
+    }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = c.text,
+        unfocusedTextColor = c.text,
+        focusedBorderColor = c.accent,
+        unfocusedBorderColor = c.border,
+        focusedLabelColor = c.accent,
+        unfocusedLabelColor = c.textSecondary,
+        cursorColor = c.accent
+    )
+
+    ModernDialogFrame(
+        title = if (existing == null) "New upcoming" else "Edit upcoming",
+        icon = Icons.Default.Event,
+        iconColor = c.accent,
+        onDismiss = onDismiss,
+        actions = {
+            if (onDelete != null) {
+                TextButton(onClick = onDelete) { Text("Delete", color = c.expense, fontWeight = FontWeight.Bold) }
+            }
+            Spacer(Modifier.weight(1f))
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Cancel", fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = { onSave(title.trim(), amount ?: 0.0, category, type, frequency, dueDate, note.trim().ifBlank { null }) },
+                enabled = canSave,
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        }
+    ) {
+        Surface(
+            color = c.panelBg,
+            shape = RoundedCornerShape(percent = 50),
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row {
+                listOf("EXPENSE" to "Expense", "INCOME" to "Income").forEach { (key, label) ->
+                    val selected = type == key
+                    Text(
+                        label,
+                        color = if (selected) c.bg else c.textSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (selected) (if (key == "INCOME") c.income else c.expense) else Color.Transparent)
+                            .clickable {
+                                if (type != key) {
+                                    type = key
+                                    category = if (key == "INCOME") "INCOME_OTHERS" else "OTHERS"
+                                }
+                            }
+                            .padding(vertical = 9.dp)
+                    )
+                }
+            }
+        }
+        OutlinedTextField(
+            value = title,
+            onValueChange = { title = it },
+            label = { Text("Title") },
+            placeholder = { Text(if (type == "INCOME") "e.g. Salary" else "e.g. Monthly rent", color = c.textTertiary) },
+            singleLine = true,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = amountText,
+            onValueChange = { v -> amountText = v.filter { it.isDigit() || it == '.' || it == ',' } },
+            label = { Text("Amount (₹)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = selectedCat.displayName,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Category") },
+                leadingIcon = { Icon(selectedCat.icon, contentDescription = null, tint = selectedCat.color, modifier = Modifier.size(18.dp)) },
+                trailingIcon = { Icon(Icons.Default.ExpandMore, contentDescription = null, tint = c.textSecondary) },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth()
+            )
+            // Invisible overlay to intercept taps (a readOnly TextField doesn't fire onClick)
+            Box(modifier = Modifier.matchParentSize().clickable { showCategoryPicker = true })
+        }
+        Column {
+            Text("DUE DATE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(
+                onClick = {
+                    val cal = Calendar.getInstance().apply { timeInMillis = dueDate }
+                    DatePickerDialog(pickerCtx, { _, y, m, d ->
+                        dueDate = Calendar.getInstance().apply { clear(); set(y, m, d) }.timeInMillis
+                    }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.CalendarToday, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.accent)
+                Spacer(Modifier.width(6.dp))
+                Text(SimpleDateFormat("EEE, d MMM yyyy", Locale.getDefault()).format(Date(dueDate)), fontSize = 13.sp)
+            }
+        }
+        Column {
+            Text("REPEATS", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(UpcomingSchedule.ONCE to "One-time", "WEEKLY" to "Weekly", "MONTHLY" to "Monthly", "YEARLY" to "Yearly").forEach { (key, label) ->
+                    val selected = frequency == key
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                        color = if (selected) c.accent else c.textSecondary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) c.accent.copy(alpha = 0.12f) else Color.Transparent)
+                            .border(1.dp, if (selected) c.accent else c.border, RoundedCornerShape(10.dp))
+                            .clickable { frequency = key }
+                            .padding(vertical = 8.dp)
+                    )
+                }
+            }
+        }
+        OutlinedTextField(
+            value = note,
+            onValueChange = { note = it },
+            label = { Text("Note (optional)") },
+            maxLines = 3,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    if (showCategoryPicker) {
+        CategorySelectionDialog(
+            categories = categoriesForType,
+            selectedCategoryName = category,
+            clearCategoryName = if (type == "INCOME") "INCOME_OTHERS" else "OTHERS",
+            onSelect = { category = it; showCategoryPicker = false },
+            onDismiss = { showCategoryPicker = false }
+        )
+    }
 }

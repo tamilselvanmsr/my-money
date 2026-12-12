@@ -36,6 +36,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             val transactions = repo.getAllTransactionsOnce()
             val budgets     = repo.getAllBudgetsOnce()
             val customCats  = repo.getAllCustomCategoriesOnce()
+            val upcomingRows = repo.getAllRecurringTransactionsSync()
 
             // Skip if DB is empty — likely first launch before any data is loaded
             if (transactions.isEmpty() && accounts.isEmpty()) {
@@ -86,6 +87,9 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 put("budgets", budgetArray); put("customCategories", ccArray)
                 // Merchant → category rules
                 put("merchantRules", JSONArray(prefs.getString("merchant_category_rules", "[]") ?: "[]"))
+                // Upcoming items + their Completed history
+                put("upcoming", UpcomingSchedule.recurringToJson(upcomingRows))
+                put("upcomingHistory", JSONArray(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]") ?: "[]"))
             }
             val encrypted = SecurityUtils.encrypt(payload.toString(), BACKUP_KEY)
             val wrapper   = JSONObject().apply {

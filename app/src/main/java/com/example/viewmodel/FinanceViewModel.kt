@@ -26,6 +26,13 @@ import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
 import com.example.utils.SmsParser
 import com.example.utils.isDuplicateImportedTransaction
+import com.example.utils.MerchantCategoryRule
+import com.example.utils.parseMerchantCategoryRules
+import com.example.utils.merchantCategoryRulesToJson
+import com.example.utils.UpcomingDoneEntry
+import com.example.utils.UpcomingReminderScheduler
+import com.example.utils.UpcomingReminders
+import com.example.utils.UpcomingSchedule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -175,7 +182,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // Configurable options backed by persistent SharedPreferences
     private val prefs = application.getSharedPreferences("finance_settings", android.content.Context.MODE_PRIVATE)
 
-    private val _carryOverPreviousAmount = MutableStateFlow(prefs.getBoolean("carry_over_previous_amount", false))
+    private val _carryOverPreviousAmount = MutableStateFlow(prefs.getBoolean("carry_over_previous_amount", true))
     val carryOverPreviousAmount: StateFlow<Boolean> = _carryOverPreviousAmount.asStateFlow()
 
     private val _showTotal = MutableStateFlow(prefs.getBoolean("show_total", true))
@@ -224,7 +231,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ── Account amount decimal places (Accounts tab + visibility list) — 0/1/2 ────
-    private val _accountAmountDecimals = MutableStateFlow(prefs.getInt("account_amount_decimals", 2))
+    private val _accountAmountDecimals = MutableStateFlow(prefs.getInt("account_amount_decimals", 0))
     val accountAmountDecimals: StateFlow<Int> = _accountAmountDecimals.asStateFlow()
     fun setAccountAmountDecimals(v: Int) {
         _accountAmountDecimals.value = v
@@ -233,7 +240,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // ── Number grouping style — Indian (1,00,000) vs. Global (100,000) ────────────
     // Defaults to Global (false) to match the app's existing unchanged display behavior.
-    private val _useIndianNumberFormat = MutableStateFlow(prefs.getBoolean("use_indian_number_format", false))
+    private val _useIndianNumberFormat = MutableStateFlow(prefs.getBoolean("use_indian_number_format", true))
     val useIndianNumberFormat: StateFlow<Boolean> = _useIndianNumberFormat.asStateFlow()
     fun setUseIndianNumberFormat(v: Boolean) {
         _useIndianNumberFormat.value = v
@@ -281,6 +288,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     sealed class PendingDeepLink {
         object Backup : PendingDeepLink()
         data class Budget(val categoryKey: String?) : PendingDeepLink()
+        object Upcoming : PendingDeepLink()
     }
     private val _pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
     val pendingDeepLink: StateFlow<PendingDeepLink?> = _pendingDeepLink.asStateFlow()
@@ -290,6 +298,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _pendingDeepLink.value = when (target) {
             "backup" -> PendingDeepLink.Backup
             "budget" -> PendingDeepLink.Budget(categoryKey)
+            "upcoming" -> PendingDeepLink.Upcoming
             else -> null
         }
     }
@@ -516,38 +525,32 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ── Merchant → Category Rules ──────────────────────────────────────────────
-    private fun loadMerchantCategoryRules(): List<Pair<String, String>> {
-        val json = prefs.getString("merchant_category_rules", "[]") ?: "[]"
-        return try {
-            val arr = org.json.JSONArray(json)
-            (0 until arr.length()).map { i ->
-                val obj = arr.getJSONObject(i)
-                obj.getString("pattern") to obj.getString("category")
-            }
-        } catch (e: Exception) { emptyList() }
-    }
+    private fun loadMerchantCategoryRules(): List<MerchantCategoryRule> =
+        parseMerchantCategoryRules(prefs.getString("merchant_category_rules", "[]"))
 
-    private fun saveMerchantCategoryRules(rules: List<Pair<String, String>>) {
-        val arr = org.json.JSONArray()
-        rules.forEach { (p, c) -> arr.put(org.json.JSONObject().put("pattern", p).put("category", c)) }
-        prefs.edit().putString("merchant_category_rules", arr.toString()).apply()
+    private fun saveMerchantCategoryRules(rules: List<MerchantCategoryRule>) {
+        prefs.edit().putString("merchant_category_rules", merchantCategoryRulesToJson(rules)).apply()
     }
 
     private val _merchantCategoryRules = MutableStateFlow(loadMerchantCategoryRules())
-    val merchantCategoryRules: StateFlow<List<Pair<String, String>>> = _merchantCategoryRules.asStateFlow()
+    val merchantCategoryRules: StateFlow<List<MerchantCategoryRule>> = _merchantCategoryRules.asStateFlow()
 
-    fun addMerchantCategoryRule(pattern: String, category: String) {
+    /** Adds a rule; a pattern can have one expense rule and one income rule at the same time, so
+     *  re-adding replaces only the existing rule of the same [type]. */
+    fun addMerchantCategoryRule(pattern: String, category: String, type: String = "EXPENSE") {
         val trimmedPattern = pattern.trim()
         val trimmedCategory = category.trim()
-        val existing = _merchantCategoryRules.value.firstOrNull { it.first.equals(trimmedPattern, ignoreCase = true) }
+        val ruleType = if (type.equals("INCOME", ignoreCase = true)) "INCOME" else "EXPENSE"
+        fun sameSlot(r: MerchantCategoryRule) = r.pattern.equals(trimmedPattern, ignoreCase = true) && r.type == ruleType
+        val existing = _merchantCategoryRules.value.firstOrNull { sameSlot(it) }
         val updated = _merchantCategoryRules.value.toMutableList()
-        updated.removeAll { it.first.equals(trimmedPattern, ignoreCase = true) }
-        updated.add(0, trimmedPattern to trimmedCategory)
+        updated.removeAll { sameSlot(it) }
+        updated.add(0, MerchantCategoryRule(trimmedPattern, trimmedCategory, ruleType))
         _merchantCategoryRules.value = updated
         saveMerchantCategoryRules(updated)
 
         viewModelScope.launch {
-            if (existing != null && existing.second.equals(trimmedCategory, ignoreCase = true)) {
+            if (existing != null && existing.category.equals(trimmedCategory, ignoreCase = true)) {
                 _toastMessage.emit("Rule already exists: '$trimmedPattern' → $trimmedCategory")
                 addNotification("Duplicate Rule", "'$trimmedPattern' → $trimmedCategory already exists.")
             } else {
@@ -557,38 +560,23 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun removeMerchantCategoryRule(pattern: String) {
-        val updated = _merchantCategoryRules.value.filter { !it.first.equals(pattern.trim(), ignoreCase = true) }
+    fun removeMerchantCategoryRule(pattern: String, type: String) {
+        val updated = _merchantCategoryRules.value.filter { !(it.pattern.equals(pattern.trim(), ignoreCase = true) && it.type == type) }
         _merchantCategoryRules.value = updated
         saveMerchantCategoryRules(updated)
     }
 
-    /** Wildcard matching: `zerodha*` = startsWith, `*paytm*` = contains, `*nova` = endsWith, else = contains */
-    private fun matchesMerchantPattern(title: String, pattern: String): Boolean {
-        val lower = title.lowercase().trim()
-        val p = pattern.lowercase().trim()
-        return when {
-            p.startsWith("*") && p.endsWith("*") && p.length > 2 -> lower.contains(p.substring(1, p.length - 1))
-            p.startsWith("*") -> lower.endsWith(p.substring(1))
-            p.endsWith("*") -> lower.startsWith(p.dropLast(1))
-            else -> lower.contains(p)
-        }
-    }
-
-    /** Returns overriding category name if any rule matches, else null. */
-    fun applyMerchantRulesToCategory(title: String): String? {
-        for ((pattern, category) in _merchantCategoryRules.value) {
-            if (matchesMerchantPattern(title, pattern)) return category
-        }
-        return null
-    }
+    /** Returns the overriding category name if any rule matches, else null — see the shared
+     *  [com.example.utils.applyMerchantRulesToCategory] for how [txType] picks income/expense rules. */
+    fun applyMerchantRulesToCategory(title: String, txType: String): String? =
+        com.example.utils.applyMerchantRulesToCategory(title, txType, _merchantCategoryRules.value)
 
     fun reapplyMerchantRulesToExisting() {
         viewModelScope.launch {
             var updatedCount = 0
             val changeDetails = mutableListOf<String>()
             allTransactions.value.forEach { tx ->
-                val override = applyMerchantRulesToCategory(tx.title)
+                val override = applyMerchantRulesToCategory(tx.title, tx.type)
                 if (override != null && !override.equals(tx.category, ignoreCase = true)) {
                     repository.updateTransaction(tx.copy(category = override))
                     updatedCount++
@@ -639,6 +627,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         checkAndRevokeExpiredPro()   // revoke on startup if trial elapsed
         checkAndLogRecurringTransactions()
         seedDefaultAccountsIfNeeded()
+        // Created up front (like the other channels) so "Upcoming Reminders" is listed in the
+        // app's notification settings before the first reminder is ever posted.
+        UpcomingReminders.ensureChannel(application)
+        viewModelScope.launch(Dispatchers.IO) {
+            UpcomingReminderScheduler.ensureScheduled(application)   // daily 9 AM Upcoming reminders
+        }
     }
 
     private fun seedDefaultAccountsIfNeeded() {
@@ -1086,7 +1080,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val recordCount = if (acc != null) allTransactions.value.count { it.note?.contains("[Acc: ${acc.name}]") == true } else 0
             repository.deleteAccount(accountId)
             val recordsText = if (recordCount == 1) "1 record" else "$recordCount records"
-            _toastMessage.emit("Account deleted — $recordsText also removed.")
+            _toastMessage.emit("Account deleted, $recordsText also removed.")
             addNotification("Account Deleted", "Account '$accName' deleted along with $recordsText.")
         }
     }
@@ -1248,6 +1242,127 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             _toastMessage.emit("Recurring schedule removed.")
         }
     }
+
+    // ── Upcoming (planned) income & expenses ───────────────────────────────────
+    // Kept as recurring_transactions rows with autoLog = false (see UpcomingSchedule), which
+    // checkAndLogRecurringTransactions skips — so they never become transactions and never touch
+    // balances, Records, Analytics or Budgets. Marking one done only advances its schedule and
+    // logs a Completed entry; it deliberately creates no transaction, because the SMS import
+    // already records the real payment.
+    private val _upcomingDoneHistory = MutableStateFlow(
+        UpcomingSchedule.parseHistory(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]"))
+    )
+    val upcomingDoneHistory: StateFlow<List<UpcomingDoneEntry>> = _upcomingDoneHistory.asStateFlow()
+
+    private fun saveUpcomingHistory(entries: List<UpcomingDoneEntry>) {
+        val capped = entries.sortedByDescending { it.doneAt }.take(UpcomingSchedule.HISTORY_LIMIT)
+        _upcomingDoneHistory.value = capped
+        prefs.edit().putString(UpcomingSchedule.HISTORY_PREF_KEY, UpcomingSchedule.historyToJson(capped)).apply()
+    }
+
+    /** Adds ([existing] == null) or updates an upcoming item. [dueDate] is the NEXT due date, so
+     *  the schedule (re)starts from it; already-completed entries stay in the Completed history. */
+    fun saveUpcomingItem(
+        existing: RecurringTransaction?,
+        title: String,
+        amount: Double,
+        category: String,
+        type: String,
+        frequency: String,
+        dueDate: Long,
+        note: String?
+    ) {
+        viewModelScope.launch {
+            if (title.isBlank() || amount <= 0.0) return@launch
+            val freq = if (frequency in UpcomingSchedule.FREQUENCIES) frequency else UpcomingSchedule.ONCE
+            val start = UpcomingSchedule.startOfDay(dueDate)
+            val item = RecurringTransaction(
+                id = existing?.id ?: 0,
+                title = title.trim(),
+                amount = amount,
+                category = category,
+                type = if (type == "INCOME") "INCOME" else "EXPENSE",
+                frequency = freq,
+                startDate = start,
+                endDate = if (freq == UpcomingSchedule.ONCE) start else Long.MAX_VALUE,
+                lastExecutedDate = 0L,
+                autoLog = false,
+                note = note?.trim()?.ifBlank { null }
+            )
+            if (existing == null) repository.insertRecurringTransaction(item) else repository.updateRecurringTransaction(item)
+            // An edit can move the due date, so drop any reminder already showing for it.
+            if (existing != null) UpcomingReminders.cancel(getApplication(), existing.id)
+            _toastMessage.emit(if (existing == null) "Added to Upcoming: ${item.title}" else "Updated: ${item.title}")
+        }
+    }
+
+    fun markUpcomingDone(item: RecurringTransaction) {
+        viewModelScope.launch {
+            val due = UpcomingSchedule.nextDue(item) ?: return@launch
+            repository.updateRecurringTransaction(item.copy(lastExecutedDate = due))
+            UpcomingReminders.cancel(getApplication(), item.id)
+            val history = _upcomingDoneHistory.value
+            var entryId = System.currentTimeMillis()
+            while (history.any { it.id == entryId }) entryId++
+            val entry = UpcomingDoneEntry(
+                id = entryId, itemId = item.id, title = item.title, amount = item.amount, type = item.type,
+                category = item.category, frequency = item.frequency, dueDate = due, doneAt = System.currentTimeMillis()
+            )
+            saveUpcomingHistory(listOf(entry) + history)
+            playScanCompleteSound()
+            _toastMessage.emit(if (item.type == "INCOME") "Marked as received: ${item.title}" else "Marked as paid: ${item.title}")
+        }
+    }
+
+    /** Rolls the item back one occurrence (so it's due again) and drops the Completed entry. */
+    fun undoUpcomingDone(entry: UpcomingDoneEntry) {
+        viewModelScope.launch {
+            val item = UpcomingSchedule.undoableItem(entry, repository.getAllRecurringTransactionsSync())
+            if (item != null) {
+                repository.updateRecurringTransaction(item.copy(lastExecutedDate = UpcomingSchedule.previousDue(item, entry.dueDate)))
+            }
+            saveUpcomingHistory(_upcomingDoneHistory.value.filter { it.id != entry.id })
+            _toastMessage.emit(if (item != null) "Moved back to Upcoming: ${entry.title}" else "Removed from Completed: ${entry.title}")
+        }
+    }
+
+    fun removeUpcomingDoneEntry(entry: UpcomingDoneEntry) {
+        saveUpcomingHistory(_upcomingDoneHistory.value.filter { it.id != entry.id })
+        playDeleteSound()
+    }
+
+    fun deleteUpcomingItem(item: RecurringTransaction) {
+        viewModelScope.launch {
+            repository.deleteRecurringTransaction(item.id)
+            UpcomingReminders.cancel(getApplication(), item.id)
+            playDeleteSound()
+            _toastMessage.emit("Removed from Upcoming: ${item.title}")
+        }
+    }
+
+    // In-app reminder for overdue Upcoming items, shown each time the app is opened fresh (see
+    // MainActivity.onCreate); coming back to it from the background, e.g. after switching apps,
+    // doesn't show it again.
+    private val _overduePrompt = MutableStateFlow<List<RecurringTransaction>>(emptyList())
+    val overduePrompt: StateFlow<List<RecurringTransaction>> = _overduePrompt.asStateFlow()
+
+    fun showOverduePromptOnLaunch() {
+        viewModelScope.launch {
+            val todayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+            val overdue = repository.getAllRecurringTransactionsSync()
+                .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.takeIf { !item.autoLog && it < todayStart }?.let { item to it } }
+                .sortedBy { it.second }
+                .map { it.first }
+            if (overdue.isNotEmpty()) _overduePrompt.value = overdue
+        }
+    }
+
+    fun dismissOverduePrompt() {
+        _overduePrompt.value = emptyList()
+    }
+
+    // The Accounts tab's "set a credit limit" nudge is shown at most once per app launch.
+    var creditLimitPromptShown = false
 
 
     // Expose all transactions
@@ -1550,6 +1665,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         put("colorHex", cc.colorHex)
                     })
                 }
+                val upcomingRows = repository.getAllRecurringTransactionsSync()
                 val payload = JSONObject().apply {
                     put("accounts", accArray)
                     put("transactions", txArray)
@@ -1557,6 +1673,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     put("customCategories", ccArray)
                     // Merchant → category rules (stored in SharedPreferences)
                     put("merchantRules", JSONArray(prefs.getString("merchant_category_rules", "[]") ?: "[]"))
+                    // Upcoming items + their Completed history (never part of balances, but user data)
+                    put("upcoming", UpcomingSchedule.recurringToJson(upcomingRows))
+                    put("upcomingHistory", JSONArray(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]") ?: "[]"))
                 }
                 val encrypted = SecurityUtils.encrypt(payload.toString(), BACKUP_KEY)
                 val wrapper = JSONObject().apply {
@@ -1668,6 +1787,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     // Also clear merchant rules on clean restore
                     _merchantCategoryRules.value = emptyList()
                     saveMerchantCategoryRules(emptyList())
+                    // ...and Upcoming items + their Completed history
+                    repository.clearRecurringTransactions()
+                    saveUpcomingHistory(emptyList())
                 }
                 if (content.trimStart().startsWith("{")) {
                     restoreFromJsonContent(content, onComplete)
@@ -2127,7 +2249,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                             if (!duplicate && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
-                                val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                                val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                                 // EPFO passbook → store as BALANCE_UPDATE so it doesn't inflate income totals
                                 val txType = if (parsed.title == "PF Contribution") "BALANCE_UPDATE" else parsed.type
                                 val tx = TransactionEntry(
@@ -2435,7 +2557,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         // Skip PF Contribution INCOME when Bal Sync is ON — balance tracked by the Balance Sync snapshot
                         val skipPfIncome = false // parsed.title == "PF Contribution" && enableBalanceSync.value
                         if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName)) {
-                            val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                            val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                             val txType = parsed.type
                             val tx = TransactionEntry(
                                 title = parsed.title,
@@ -2814,7 +2936,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             // Skip PF Contribution INCOME when Bal Sync is ON
                             val skipPfIncome = parsed.title == "PF Contribution" && enableBalanceSync.value
                             if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
-                                val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                                val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                                 val txType = parsed.type
                                 val tx = TransactionEntry(
                                     title = parsed.title,
@@ -3265,24 +3387,39 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            // Restore merchant → category rules (merge: add rules not already present)
+            // Restore merchant → category rules (merge: add rules not already present — one per
+            // pattern AND type, since a pattern may have both an expense and an income rule)
             val merchantRulesArray = payload.optJSONArray("merchantRules")
             if (merchantRulesArray != null && merchantRulesArray.length() > 0) {
-                val currentRules = _merchantCategoryRules.value.map { it.first.lowercase() }.toSet()
-                val toAdd = mutableListOf<Pair<String, String>>()
-                for (i in 0 until merchantRulesArray.length()) {
-                    val obj = merchantRulesArray.getJSONObject(i)
-                    val pattern = obj.optString("pattern", "").trim()
-                    val category = obj.optString("category", "").trim()
-                    if (pattern.isNotBlank() && category.isNotBlank() && pattern.lowercase() !in currentRules) {
-                        toAdd.add(pattern to category)
-                    }
-                }
+                fun ruleKey(r: MerchantCategoryRule) = "${r.pattern.lowercase()}|${r.type}"
+                val currentRules = _merchantCategoryRules.value.mapTo(mutableSetOf()) { ruleKey(it) }
+                val toAdd = parseMerchantCategoryRules(merchantRulesArray.toString())
+                    .map { it.copy(pattern = it.pattern.trim(), category = it.category.trim()) }
+                    .filter { it.pattern.isNotBlank() && it.category.isNotBlank() && ruleKey(it) !in currentRules }
                 if (toAdd.isNotEmpty()) {
-                    val merged = (toAdd + _merchantCategoryRules.value).distinctBy { it.first.lowercase() }
+                    val merged = (toAdd + _merchantCategoryRules.value).distinctBy { ruleKey(it) }
                     _merchantCategoryRules.value = merged
                     saveMerchantCategoryRules(merged)
                 }
+            }
+
+            // Restore Upcoming items + their Completed history (merge: skip ones already present)
+            val upcomingArray = payload.optJSONArray("upcoming")
+            if (upcomingArray != null && upcomingArray.length() > 0) {
+                fun upcomingKey(r: RecurringTransaction) = "${r.title}|${r.amount}|${r.type}|${r.frequency}|${r.startDate}"
+                val existingUpcomingKeys = repository.getAllRecurringTransactionsSync().mapTo(mutableSetOf()) { upcomingKey(it) }
+                for (i in 0 until upcomingArray.length()) {
+                    val rec = UpcomingSchedule.recurringFromJson(upcomingArray.optJSONObject(i)) ?: continue
+                    if (existingUpcomingKeys.add(upcomingKey(rec))) repository.insertRecurringTransaction(rec)
+                }
+            }
+            val upcomingHistoryArray = payload.optJSONArray("upcomingHistory")
+            if (upcomingHistoryArray != null && upcomingHistoryArray.length() > 0) {
+                fun historyKey(e: UpcomingDoneEntry) = "${e.title}|${e.type}|${e.amount}|${e.dueDate}"
+                val currentHistory = _upcomingDoneHistory.value
+                val knownKeys = currentHistory.mapTo(mutableSetOf()) { historyKey(it) }
+                val incoming = UpcomingSchedule.parseHistory(upcomingHistoryArray.toString()).filter { knownKeys.add(historyKey(it)) }
+                if (incoming.isNotEmpty()) saveUpcomingHistory(currentHistory + incoming)
             }
 
             _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")

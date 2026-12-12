@@ -124,6 +124,9 @@ interface FinanceDao {
     @Query("DELETE FROM recurring_transactions WHERE id = :id")
     suspend fun deleteRecurringTransactionById(id: Int)
 
+    @Query("DELETE FROM recurring_transactions")
+    suspend fun clearAllRecurringTransactions()
+
     // Accounts
     @Query("SELECT * FROM accounts ORDER BY name ASC")
     fun getAllAccounts(): Flow<List<Account>>

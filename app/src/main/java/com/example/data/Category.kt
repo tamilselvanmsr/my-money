@@ -84,7 +84,7 @@ enum class ExpenseCategory(
     REWARDS("Rewards",                 Icons.Default.MilitaryTech,    Color(0xFF76FF03), "INCOME"),
     COINS("Coins",                     Icons.Default.Savings,         Color(0xFFD500F9), "INCOME"),
     UPI("UPI",                         Icons.Default.QrCode,          Color(0xFF40C4FF), "INCOME"),
-    BORROWED_MONEY("Borrowed Money",   Icons.Default.CallReceived,    Color(0xFF00E676), "INCOME"),
+    BORROWED_MONEY("Repayment",        Icons.Default.CallReceived,    Color(0xFF00E676), "INCOME"),
     INTEREST("Interest",               Icons.Default.ShowChart,       Color(0xFF00E5FF), "INCOME"),
     REIMBURSEMENT("Reimbursement",     Icons.Default.CurrencyExchange, Color(0xFFFF1744), "INCOME"),
     DIVIDEND("Dividend",               Icons.Default.Paid,            Color(0xFF651FFF), "INCOME"),

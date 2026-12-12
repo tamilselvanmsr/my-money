@@ -27,6 +27,9 @@ class SmsReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "android.provider.Telephony.SMS_RECEIVED") return
+        // Automatic tracking is a Pro feature: SMS that arrive while Pro is off (or once a trial or pass
+        // has run out) aren't imported; a Scan Inbox after upgrading picks them up.
+        if (!isProActive(context)) return
 
         val bundle = intent.extras ?: return
         try {
@@ -54,6 +57,8 @@ class SmsReceiver : BroadcastReceiver() {
                     if (parsed != null) {
                         val db = FinanceDatabase.getDatabase(context.applicationContext)
                         val dao = db.financeDao()
+                        // The first real SMS import replaces the sample data.
+                        com.example.utils.DemoData.clearIfActive(context.applicationContext, dao)
 
                         val targetTime = parsed.parsedTimestamp ?: timestampMillis
 
@@ -220,7 +225,7 @@ class SmsReceiver : BroadcastReceiver() {
                         }
                         if (!isDuplicate) {
                             val merchantRules = com.example.utils.loadMerchantCategoryRules(context)
-                            val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, merchantRules)
+                            val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, parsed.type, merchantRules)
                                 ?: parsed.category.name
                             val transaction = TransactionEntry(
                                 title = parsed.title,
@@ -347,6 +352,17 @@ class SmsReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             Log.e("SmsReceiver", "Error receiving incoming SMS: ${e.message}", e)
         }
+    }
+
+    /**
+     * Pro is on and, for a trial or pass, its end date hasn't passed yet (the app itself switches an
+     * ended one off the next time it checks, which may not have happened while it was closed).
+     */
+    private fun isProActive(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("paid_features_enabled", false)) return false
+        val expiresAt = prefs.getLong("pro_expires_at", 0L)
+        return expiresAt <= 0L || System.currentTimeMillis() <= expiresAt
     }
 
     /** The delta shown in a Balance Sync notification is the UNEXPLAINED portion of the change
